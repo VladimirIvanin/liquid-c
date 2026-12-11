@@ -42,6 +42,32 @@ def benchmark_fixtures
       "expected" => "x" * 96,
     },
   )
+  fields = (1..9).to_h { |i| ["field#{i}", "v#{i}"] }
+  outputs = fields.keys.map { |key| "{{ item.#{key} | upcase }}" }.join
+  expected = (1..9).map { |i| "V#{i}" }.join
+  fixtures.push(
+    {
+      "id" => "short_lookups/filter_arguments",
+      "source" => "{{ item.title | default: '—' | escape }}",
+      "assigns" => { "item" => { "title" => "<entry>" } },
+      "partials" => {},
+      "expected" => "&lt;entry&gt;",
+    },
+    {
+      "id" => "short_lookups/flat",
+      "source" => outputs,
+      "assigns" => { "item" => fields },
+      "partials" => {},
+      "expected" => expected,
+    },
+    {
+      "id" => "short_lookups/nested",
+      "source" => "{% for item in items %}{% if item.visible %}#{outputs}{% endif %}{% endfor %}",
+      "assigns" => { "items" => [fields.merge("visible" => true)] },
+      "partials" => {},
+      "expected" => expected,
+    },
+  )
   case_assigns = (0...96).to_h do |index|
     value = { "value" => 2 }
     40.times { value = { "child" => value } }

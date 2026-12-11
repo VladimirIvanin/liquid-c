@@ -25,14 +25,15 @@ Liquid::VariableLookup.class_eval do
   def compile_evaluate(code)
     code.add_find_variable(name)
     guards = []
-    lookups.each_with_index do |lookup, i|
-      is_command = @command_flags & (1 << i) != 0
-      if is_command
+    index = 0
+    lookups.each do |lookup|
+      if @command_flags[index] == 1
         code.add_lookup_command(lookup)
       else
         code.add_lookup_key(lookup)
       end
-      guards << code.add_lookup_guard if i + 1 < lookups.size
+      index += 1
+      guards << code.add_lookup_guard if index < lookups.size
     end
     guards.each { |guard| code.patch_lookup_guard(guard) }
   end
