@@ -127,7 +127,7 @@ class NativeParserTest < Minitest::Test
   def test_short_output_frontend_respects_regexp_match
     skip("requires MRI short output guards") unless Liquid::C.respond_to?(:native_register_short_variable_guards, true)
 
-    assert_parser_child(<<~'RUBY')
+    assert_parser_child(<<~RUBY)
       require "liquid/c"
       source = "{{ item.title | default: 'untitled' }}"
       render = ->(stats) {

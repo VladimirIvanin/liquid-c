@@ -120,13 +120,18 @@ static bool native_snapshot_matches(VALUE value, VALUE snapshot)
     return true;
 }
 
+static bool native_constant_matches_at(VALUE owner, ID id, VALUE expected, VALUE snapshot)
+{
+    if (!rb_const_defined_at(owner, id) || RTEST(native_autoload_p(owner, id)) || rb_const_get_at(owner, id) != expected)
+        return false;
+    return native_snapshot_matches(expected, snapshot);
+}
+
 static VALUE native_constant_matches(VALUE self, VALUE owner, VALUE name, VALUE expected, VALUE snapshot)
 {
     if (!RB_TYPE_P(owner, T_CLASS) && !RB_TYPE_P(owner, T_MODULE)) return Qfalse;
     Check_Type(name, T_SYMBOL);
-    ID id = SYM2ID(name);
-    if (!rb_const_defined_at(owner, id) || RTEST(native_autoload_p(owner, id)) || rb_const_get_at(owner, id) != expected) return Qfalse;
-    return native_snapshot_matches(expected, snapshot) ? Qtrue : Qfalse;
+    return native_constant_matches_at(owner, SYM2ID(name), expected, snapshot) ? Qtrue : Qfalse;
 }
 
 // Public reflection is portable but expensive. Amortize it only over complex
@@ -1067,7 +1072,10 @@ static ID short_document_id, short_cache_option, short_accepted, short_modes[3];
 static size_t short_guard_gc;
 static bool short_guards_valid;
 #define SHORT_METHOD_LIMIT 64
+#define SHORT_CONSTANT_LIMIT 64
 static uintptr_t short_entries[SHORT_METHOD_LIMIT];
+static struct { ID name; bool public_call; } short_method_specs[SHORT_METHOD_LIMIT];
+static ID short_constant_names[SHORT_CONSTANT_LIMIT];
 
 static bool short_variable_tracing(void)
 {
@@ -1081,12 +1089,14 @@ static VALUE native_register_short_variable_guards(VALUE self, VALUE methods, VA
     Check_Type(constants, T_ARRAY);
     Check_Type(scanner, T_CLASS);
     if (!rb_obj_is_proc(validator)) rb_raise(rb_eTypeError, "expected guard validator Proc");
-    if (RARRAY_LEN(methods) > SHORT_METHOD_LIMIT) return Qnil;
+    if (RARRAY_LEN(methods) > SHORT_METHOD_LIMIT || RARRAY_LEN(constants) > SHORT_CONSTANT_LIMIT) return Qnil;
     for (long i = 0; i < RARRAY_LEN(methods); i++) {
         VALUE spec = RARRAY_AREF(methods, i);
         Check_Type(spec, T_ARRAY);
         if (RARRAY_LEN(spec) != 3 || (!RB_TYPE_P(RARRAY_AREF(spec, 0), T_CLASS) &&
             !RB_TYPE_P(RARRAY_AREF(spec, 0), T_MODULE)) || !SYMBOL_P(RARRAY_AREF(spec, 1))) return Qnil;
+        short_method_specs[i].name = SYM2ID(RARRAY_AREF(spec, 1));
+        short_method_specs[i].public_call = RTEST(RARRAY_AREF(spec, 2));
         rb_obj_freeze(spec);
     }
     for (long i = 0; i < RARRAY_LEN(constants); i++) {
@@ -1094,6 +1104,7 @@ static VALUE native_register_short_variable_guards(VALUE self, VALUE methods, VA
         Check_Type(spec, T_ARRAY);
         if (RARRAY_LEN(spec) != 5 || (!RB_TYPE_P(RARRAY_AREF(spec, 0), T_CLASS) &&
             !RB_TYPE_P(RARRAY_AREF(spec, 0), T_MODULE)) || !SYMBOL_P(RARRAY_AREF(spec, 1))) return Qnil;
+        short_constant_names[i] = SYM2ID(RARRAY_AREF(spec, 1));
         rb_obj_freeze(spec);
     }
     short_methods = rb_obj_freeze(methods);
@@ -1108,9 +1119,9 @@ static bool short_method_entries(uintptr_t *entries, bool capture)
     for (long i = 0; i < RARRAY_LEN(short_methods); i++) {
         VALUE spec = RARRAY_AREF(short_methods, i);
         VALUE owner = RARRAY_AREF(spec, 0);
-        ID name = SYM2ID(RARRAY_AREF(spec, 1));
+        ID name = short_method_specs[i].name;
         uintptr_t entry = (uintptr_t)short_method_entry(owner, name);
-        if (!entry || (RTEST(RARRAY_AREF(spec, 2)) && rb_method_boundp(owner, name, 3) != 1)) return false;
+        if (!entry || (short_method_specs[i].public_call && rb_method_boundp(owner, name, 3) != 1)) return false;
         if (capture) entries[i] = entry;
         else if (entries[i] != entry) return false;
     }
@@ -1142,12 +1153,13 @@ static bool short_constants_standard(void)
 {
     for (long i = 0; i < RARRAY_LEN(short_constants); i++) {
         VALUE spec = RARRAY_AREF(short_constants, i);
+        VALUE owner = RARRAY_AREF(spec, 0);
+        ID name = short_constant_names[i];
         if (RARRAY_AREF(spec, 3) == Qfalse) {
-            if (rb_const_defined_at(RARRAY_AREF(spec, 0), SYM2ID(RARRAY_AREF(spec, 1)))) return false;
-            continue;
+            if (rb_const_defined_at(owner, name)) return false;
+        } else if (!native_constant_matches_at(owner, name, RARRAY_AREF(spec, 2), RARRAY_AREF(spec, 4))) {
+            return false;
         }
-        if (!RTEST(native_constant_matches(Qnil, RARRAY_AREF(spec, 0), RARRAY_AREF(spec, 1),
-            RARRAY_AREF(spec, 2), RARRAY_AREF(spec, 4)))) return false;
     }
     return true;
 }
