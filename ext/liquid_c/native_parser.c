@@ -4,6 +4,10 @@
 #include "document_body.h"
 #include "variable.h"
 #include <stdlib.h>
+#ifdef HAVE_DLSYM
+#include <dlfcn.h>
+static VALUE (*native_hash_compare_by_id)(VALUE);
+#endif
 
 // This frontend is deliberately non-diagnostic. Unsupported syntax is returned
 // to Liquid's parser, which owns mode-specific errors and warnings. All offsets
@@ -21,9 +25,10 @@ typedef struct {
 } native_parser_t;
 
 enum { N_END = 256, N_ID, N_NUMBER, N_STRING, N_DOTDOT, N_COMPARE, N_UNSUPPORTED };
+enum { N_SHORT_VARIABLE = 5 };
 
 static ID id_name, id_lookups, id_commands, id_start, id_end;
-static ID id_string_scanner, id_new_native, id_allocate_native;
+static ID id_string_scanner, id_new_native, id_allocate_native, id_parser_loop;
 static ID id_disabled_native, id_mode_native, id_cache_native;
 static ID id_options_native, id_stats_native, id_enabled_native, id_parse_context_native, id_for_fields[6];
 static VALUE native_context_class, native_case_class, native_if_class, native_unless_class, native_for_class;
@@ -53,8 +58,8 @@ static VALUE native_autoload_p(VALUE owner, ID name)
 static VALUE native_hash_property(VALUE hash, size_t reader)
 {
     if (CLASS_OF(hash) != rb_cHash) return Qundef;
-#ifdef HAVE_RB_HASH_COMPARE_BY_ID_P
-    if (reader == HASH_IDENTITY_READER) return rb_hash_compare_by_id_p(hash);
+#ifdef HAVE_DLSYM
+    if (reader == HASH_IDENTITY_READER && native_hash_compare_by_id) return native_hash_compare_by_id(hash);
 #endif
     if (NIL_P(native_hash_readers[reader])) return Qundef;
     return liquid_method_call(1, &hash, native_hash_readers[reader]);
@@ -77,7 +82,7 @@ static VALUE native_capture_constant(VALUE owner, const char *name)
 
 typedef struct { const VALUE *owner; ID method; bool public_call; } primitive_guard_t;
 static primitive_guard_t primitive_guards[96];
-static size_t primitive_guard_count;
+static size_t primitive_guard_count, short_primitive_guard_count;
 
 static void native_guard_primitive(const VALUE *owner, const char *method)
 {
@@ -89,13 +94,14 @@ static void native_guard_primitive(const VALUE *owner, const char *method)
     guard->public_call = strcmp(method, "initialize_copy") && strcmp(method, "initialize_dup");
 }
 
-static bool native_primitives_standard(bool check_visibility)
+static bool native_primitives_standard(int operation)
 {
-    for (size_t i = 0; i < primitive_guard_count; i++) {
+    size_t count = operation == N_SHORT_VARIABLE ? short_primitive_guard_count : primitive_guard_count;
+    for (size_t i = 0; i < count; i++) {
         const primitive_guard_t *guard = &primitive_guards[i];
         VALUE owner = *guard->owner;
         if (!liquid_method_basic_definition_p(owner, guard->method)) return false;
-        if (check_visibility && guard->public_call && rb_method_boundp(owner, guard->method, 3) != 1) return false;
+        if (guard->public_call && rb_method_boundp(owner, guard->method, 3) != 1) return false;
     }
     return true;
 }
@@ -348,9 +354,13 @@ static VALUE native_expression(native_parser_t *p);
 static bool native_validate_expression(native_parser_t *p)
 {
     if (liquid_stack_check()) {
-        if (p->code) return false;
+        if (p->code || p->operation == N_SHORT_VARIABLE) return false;
         rb_raise(rb_eSysStackError, "stack level too deep");
     }
+    // Short output expressions use only dotted lookups and quoted strings.
+    // The full Ruby parser handles ranges, bracket expressions and numerics.
+    bool short_variable = p->operation == N_SHORT_VARIABLE;
+    if (short_variable && p->token != N_ID && p->token != N_STRING) return false;
     if (p->token == N_NUMBER || p->token == N_STRING) { native_next(p); return true; }
     if (p->token == '(') {
         native_next(p);
@@ -370,6 +380,7 @@ static bool native_validate_expression(native_parser_t *p)
     } else return false;
     size_t lookups = 0;
     while (p->token == '.' || p->token == '[') {
+        if (short_variable && p->token == '[') return false;
         if (p->code && ++lookups > 60) return false;
         bool dot = p->token == '.';
         native_next(p);
@@ -396,7 +407,10 @@ static bool native_validate_variable(native_parser_t *p, native_parser_t *name)
                 if (p->token == N_ID) {
                     native_parser_t saved = *p;
                     native_next(p);
-                    if (p->token == ':') native_next(p);
+                    if (p->token == ':') {
+                        if (p->operation == N_SHORT_VARIABLE) return false;
+                        native_next(p);
+                    }
                     else *p = saved;
                 }
                 if (!native_validate_expression(p)) return false;
@@ -432,7 +446,10 @@ static VALUE native_expression_probed(native_parser_t *p, const native_parser_t 
                 if (found == Qundef) found = native_pending_lookup(p, key);
                 if (found != Qundef) {
                     if (p->code && !native_compile_cached(p->code, found, p->initial_gc_count)) return Qundef;
-                    *p = probe;
+                    p->position = probe.position;
+                    p->start = probe.start;
+                    p->end = probe.end;
+                    p->token = probe.token;
                     return found;
                 }
             }
@@ -843,9 +860,11 @@ static VALUE native_variable_body_probed(VALUE opaque, const native_parser_t *va
     if (p->operation == 2) return native_for_body(p);
     if (p->operation == 3) return native_single_expression_body(p);
     if (p->operation == 4) return native_include_body(p);
-    native_parser_t probe = *p;
-    if (!p->code && !native_validate_variable(&probe, NULL)) return Qnil;
-    if (!p->code) p->pending = rb_hash_new();
+    if (!p->code && !validated_name) {
+        native_parser_t probe = *p;
+        if (!native_validate_variable(&probe, NULL)) return Qnil;
+    }
+    if (!p->code && !p->compact_pending) p->pending = rb_hash_new();
     native_next(p);
     bool empty = p->token == N_END;
     VALUE name = empty ? Qnil : native_expression_probed(p, validated_name, Qnil);
@@ -940,9 +959,10 @@ static VALUE native_variable_body(VALUE opaque)
 
 static bool native_payload_methods_standard(int operation)
 {
-    if (!native_primitives_standard(true)) return false;
-    VALUE constructors[] = { cLiquidVariableLookup, cLiquidRangeLookup, native_parser_class };
-    for (size_t i = 0; i < sizeof(constructors) / sizeof(constructors[0]); i++) {
+    if (!native_primitives_standard(operation)) return false;
+    VALUE constructors[] = { cLiquidVariableLookup, native_parser_class, cLiquidRangeLookup };
+    size_t count = operation == N_SHORT_VARIABLE ? 2 : 3;
+    for (size_t i = 0; i < count; i++) {
         VALUE owner = CLASS_OF(constructors[i]);
         if (!RB_TYPE_P(constructors[i], T_CLASS) ||
             rb_get_alloc_func(constructors[i]) != rb_get_alloc_func(rb_cObject) ||
@@ -956,7 +976,11 @@ static bool native_payload_methods_standard(int operation)
         if (!liquid_method_basic_definition_p(owner, id_new_native) ||
             !liquid_method_basic_definition_p(owner, id_allocate_native)) return false;
     }
-    return true;
+    if (operation != N_SHORT_VARIABLE) return true;
+    // Parser#variable_lookups calls the inherited private Kernel#loop.
+    // Flag 1 excludes private methods while still finding protected ones.
+    return liquid_method_basic_definition_p(native_parser_class, id_parser_loop) &&
+        rb_method_boundp(native_parser_class, id_parser_loop, 1) == 0;
 }
 
 static VALUE native_parse_payload(VALUE markup, VALUE cache, int operation, bool checked_cache, bool checked_methods, variable_compile_guard_t *guard)
@@ -1033,6 +1057,177 @@ static VALUE native_record_stats(VALUE self, VALUE context, VALUE reason)
     return Qnil;
 }
 
+#ifdef LIQUID_HAVE_SHORT_VARIABLE_GUARDS
+struct rb_method_entry_struct;
+static const struct rb_method_entry_struct *(*short_method_entry)(VALUE, ID);
+static const rb_event_flag_t *short_event_flags;
+static const unsigned int *short_local_events;
+static VALUE short_methods, short_constants, short_validator, short_scanner_class;
+static ID short_document_id, short_cache_option, short_accepted, short_modes[3];
+static size_t short_guard_gc;
+static bool short_guards_valid;
+#define SHORT_METHOD_LIMIT 64
+static uintptr_t short_entries[SHORT_METHOD_LIMIT];
+
+static bool short_variable_tracing(void)
+{
+    return *short_event_flags || *short_local_events;
+}
+
+static VALUE native_register_short_variable_guards(VALUE self, VALUE methods, VALUE constants, VALUE validator, VALUE scanner)
+{
+    if (!NIL_P(short_methods)) return Qnil;
+    Check_Type(methods, T_ARRAY);
+    Check_Type(constants, T_ARRAY);
+    Check_Type(scanner, T_CLASS);
+    if (!rb_obj_is_proc(validator)) rb_raise(rb_eTypeError, "expected guard validator Proc");
+    if (RARRAY_LEN(methods) > SHORT_METHOD_LIMIT) return Qnil;
+    for (long i = 0; i < RARRAY_LEN(methods); i++) {
+        VALUE spec = RARRAY_AREF(methods, i);
+        Check_Type(spec, T_ARRAY);
+        if (RARRAY_LEN(spec) != 3 || (!RB_TYPE_P(RARRAY_AREF(spec, 0), T_CLASS) &&
+            !RB_TYPE_P(RARRAY_AREF(spec, 0), T_MODULE)) || !SYMBOL_P(RARRAY_AREF(spec, 1))) return Qnil;
+        rb_obj_freeze(spec);
+    }
+    for (long i = 0; i < RARRAY_LEN(constants); i++) {
+        VALUE spec = RARRAY_AREF(constants, i);
+        Check_Type(spec, T_ARRAY);
+        if (RARRAY_LEN(spec) != 5 || (!RB_TYPE_P(RARRAY_AREF(spec, 0), T_CLASS) &&
+            !RB_TYPE_P(RARRAY_AREF(spec, 0), T_MODULE)) || !SYMBOL_P(RARRAY_AREF(spec, 1))) return Qnil;
+        rb_obj_freeze(spec);
+    }
+    short_methods = rb_obj_freeze(methods);
+    short_constants = rb_obj_freeze(constants);
+    short_validator = validator;
+    short_scanner_class = scanner;
+    return Qnil;
+}
+
+static bool short_method_entries(uintptr_t *entries, bool capture)
+{
+    for (long i = 0; i < RARRAY_LEN(short_methods); i++) {
+        VALUE spec = RARRAY_AREF(short_methods, i);
+        VALUE owner = RARRAY_AREF(spec, 0);
+        ID name = SYM2ID(RARRAY_AREF(spec, 1));
+        uintptr_t entry = (uintptr_t)short_method_entry(owner, name);
+        if (!entry || (RTEST(RARRAY_AREF(spec, 2)) && rb_method_boundp(owner, name, 3) != 1)) return false;
+        if (capture) entries[i] = entry;
+        else if (entries[i] != entry) return false;
+    }
+    return true;
+}
+
+static bool short_methods_standard(size_t gc)
+{
+    if (short_guards_valid && short_guard_gc == gc)
+        return short_method_entries(short_entries, false);
+
+    // Entries are opaque identity tokens, scoped to one GC epoch. Refresh
+    // against the original Ruby methods before trusting a new set of tokens.
+    // Keeping them as integers avoids rooting MRI's internal objects.
+    uintptr_t entries[SHORT_METHOD_LIMIT];
+    if (!liquid_method_basic_definition_p(native_unbound_class, rb_intern("bind_call")) ||
+        !liquid_method_basic_definition_p(native_unbound_class, rb_intern("==")) ||
+        !short_method_entries(entries, true) ||
+        !RTEST(rb_proc_call_with_block(short_validator, 0, NULL, Qnil)) ||
+        gc != liquid_gc_count() || short_variable_tracing() ||
+        !short_method_entries(entries, false)) return false;
+    memcpy(short_entries, entries, (size_t)RARRAY_LEN(short_methods) * sizeof(*entries));
+    short_guard_gc = gc;
+    short_guards_valid = true;
+    return true;
+}
+
+static bool short_constants_standard(void)
+{
+    for (long i = 0; i < RARRAY_LEN(short_constants); i++) {
+        VALUE spec = RARRAY_AREF(short_constants, i);
+        if (RARRAY_AREF(spec, 3) == Qfalse) {
+            if (rb_const_defined_at(RARRAY_AREF(spec, 0), SYM2ID(RARRAY_AREF(spec, 1)))) return false;
+            continue;
+        }
+        if (!RTEST(native_constant_matches(Qnil, RARRAY_AREF(spec, 0), RARRAY_AREF(spec, 1),
+            RARRAY_AREF(spec, 2), RARRAY_AREF(spec, 4)))) return false;
+    }
+    return true;
+}
+
+static VALUE short_expression_cache(VALUE context)
+{
+    if (!RTEST(rb_ivar_get(context, short_document_id)) ||
+        rb_ivar_get(context, id_disabled_native) != Qfalse || !RTEST(rb_ivar_get(mLiquidC, id_enabled_native)))
+        return Qundef;
+    const char *optout = getenv("LIQUID_C_NATIVE_PARSER");
+    if (optout && !strcmp(optout, "false")) return Qundef;
+#ifdef LIQUID_C_TEST_ALLOC_FAILURES
+    if (!NIL_P(native_parser_test_callback)) return Qundef;
+#endif
+    VALUE mode = rb_ivar_get(context, id_mode_native);
+    if (mode != ID2SYM(short_modes[0]) && mode != ID2SYM(short_modes[1]) && mode != ID2SYM(short_modes[2]))
+        return Qundef;
+    VALUE scanner = rb_ivar_get(context, id_string_scanner);
+    if (CLASS_OF(scanner) != short_scanner_class || OBJ_FROZEN(scanner) ||
+        !liquid_method_basic_definition_p(short_scanner_class, rb_intern("is_a?"))) return Qundef;
+    VALUE options = rb_ivar_get(context, id_options_native);
+    if (CLASS_OF(options) != rb_cHash || RTEST(rb_hash_lookup2(options, ID2SYM(short_cache_option), Qnil)))
+        return Qundef;
+    VALUE cache = rb_ivar_get(context, id_cache_native);
+    if (!RTEST(cache)) return Qnil;
+    if (CLASS_OF(cache) != rb_cHash || OBJ_FROZEN(cache) || RHASH_SIZE(cache) > 32) return Qundef;
+    return cache;
+}
+
+static VALUE native_short_variable(VALUE markup, VALUE context, VALUE variable)
+{
+    if (NIL_P(short_methods) || !RB_TYPE_P(markup, T_STRING) || CLASS_OF(markup) != rb_cString) return Qnil;
+    size_t length = (size_t)RSTRING_LEN(markup);
+    if (length > 256) return Qnil;
+    // Simple names are cheaper in the regular parser than checking short-path guards.
+    const char *bytes = RSTRING_PTR(markup);
+    if (!memchr(bytes, '.', length) && !memchr(bytes, '|', length)) return Qnil;
+    if (short_variable_tracing() || CLASS_OF(context) != native_context_class ||
+        CLASS_OF(variable) != cLiquidVariable || rb_enc_get_index(markup) != utf8_encoding_index) return Qnil;
+    VALUE cache = short_expression_cache(context);
+    if (cache == Qundef) return Qnil;
+
+    native_parser_t probe = {
+        .source = markup, .length = length, .operation = N_SHORT_VARIABLE,
+    };
+    native_parser_t name_end;
+    if (!native_validate_variable(&probe, &name_end)) return Qnil;
+
+    size_t gc = liquid_gc_count();
+    bool refresh = !short_guards_valid || short_guard_gc != gc;
+    if (!native_payload_methods_standard(N_SHORT_VARIABLE) || !short_methods_standard(gc) || !short_constants_standard() ||
+        gc != liquid_gc_count() || short_variable_tracing()) return Qnil;
+    // Refresh can run Ruby. Read the cache and other inputs after it returns.
+    if (refresh) {
+        cache = short_expression_cache(context);
+        if (cache == Qundef || !native_payload_methods_standard(N_SHORT_VARIABLE)) return Qnil;
+    }
+    if (!NIL_P(cache) && !native_string_cache(cache)) return Qnil;
+
+    native_parser_t parser = {
+        .source = rb_str_dup_frozen(markup), .cache = cache, .pending = Qnil, .operation = N_SHORT_VARIABLE,
+        .initial_gc_count = gc, .guarded = true, .compact_pending = true,
+    };
+    if (gc != liquid_gc_count() || rb_enc_get_index(parser.source) != utf8_encoding_index ||
+        rb_enc_str_coderange(parser.source) == ENC_CODERANGE_BROKEN) return Qnil;
+    parser.length = (size_t)RSTRING_LEN(parser.source);
+    // Guard refresh can yield to Ruby. In that case validate the owned copy.
+    const native_parser_t *validated_name = refresh ? NULL : &name_end;
+    VALUE result = native_variable_body_probed((VALUE)&parser, validated_name);
+    RB_GC_GUARD(parser.source);
+    if (NIL_P(result) || gc != liquid_gc_count() || short_variable_tracing()) return Qnil;
+    VALUE pending = rb_ary_pop(result);
+    if (RB_TYPE_P(pending, T_STRING)) rb_hash_aset(cache, pending, parser.pending_value);
+    else native_publish_cache(Qnil, cache, pending);
+    native_record_stats(Qnil, context, ID2SYM(short_accepted));
+    RB_GC_GUARD(result);
+    return result;
+}
+#endif
+
 static VALUE native_parser_tracing(VALUE self)
 {
     // Portable frontend checks methods before and after construction; the
@@ -1107,6 +1302,10 @@ static VALUE native_install_case_parser(VALUE self)
 static VALUE native_variable_frontend(VALUE self, VALUE markup, VALUE context, VALUE variable)
 {
     if (!native_variable_ready) return Qnil;
+#ifdef LIQUID_HAVE_SHORT_VARIABLE_GUARDS
+    VALUE result = native_short_variable(markup, context, variable);
+    if (!NIL_P(result)) return result;
+#endif
     if (!RTEST(native_variable_candidate(self, markup, context))) return Qnil;
     VALUE helper = rb_const_get(mLiquidC, rb_intern("NativeParser"));
     return rb_funcall(helper, rb_intern("parse"), 3, markup, context, variable);
@@ -1147,6 +1346,30 @@ bool variable_output_method_standard(void) { return false; }
 
 void liquid_define_native_parser(void)
 {
+#ifdef HAVE_DLSYM
+    native_hash_compare_by_id = (VALUE (*)(VALUE))dlsym(RTLD_DEFAULT, "rb_hash_compare_by_id_p");
+#endif
+#ifdef LIQUID_HAVE_SHORT_VARIABLE_GUARDS
+    short_method_entry = (const struct rb_method_entry_struct *(*)(VALUE, ID))dlsym(RTLD_DEFAULT, "rb_method_entry");
+    short_event_flags = dlsym(RTLD_DEFAULT, "ruby_vm_event_flags");
+    short_local_events = dlsym(RTLD_DEFAULT, "ruby_vm_event_local_num");
+    short_methods = Qnil;
+    if (short_method_entry && short_event_flags && short_local_events && native_hash_compare_by_id) {
+        VALUE *short_roots[] = { &short_methods, &short_constants, &short_validator, &short_scanner_class };
+        for (size_t i = 0; i < sizeof(short_roots) / sizeof(short_roots[0]); i++) {
+            *short_roots[i] = Qnil;
+            rb_global_variable(short_roots[i]);
+        }
+        short_document_id = rb_intern("document_body");
+        short_cache_option = rb_intern("expression_cache");
+        short_accepted = rb_intern("accepted");
+        short_modes[0] = rb_intern("lax");
+        short_modes[1] = rb_intern("warn");
+        short_modes[2] = rb_intern("strict");
+        rb_define_private_method(rb_singleton_class(mLiquidC), "native_register_short_variable_guards",
+            native_register_short_variable_guards, 4);
+    }
+#endif
 #ifdef LIQUID_C_TEST_ALLOC_FAILURES
     rb_global_variable(&native_parser_test_callback);
     rb_define_singleton_method(mLiquidC, "native_parser_test_callback=", native_set_parser_test_callback, 1);
@@ -1186,38 +1409,50 @@ void liquid_define_native_parser(void)
             liquid_method_basic_definition_p(rb_cHash, property)) native_hash_readers[i] = reader;
         RB_GC_GUARD(unbound);
     }
-    const char *strings[] = { "strip", "start_with?", "end_with?", "scan", "match", "to_f", "[]", "freeze", "=~", "<<", "==", "byteslice", "length", "dup", "initialize_copy", "initialize_dup", "hash", "eql?" };
+    const char *strings[] = { "strip", "start_with?", "end_with?", "scan", "match", "[]", "freeze", "<<", "==", "hash", "eql?" };
     for (size_t i = 0; i < sizeof(strings) / sizeof(strings[0]); i++) native_guard_primitive(&rb_cString, strings[i]);
-    const char *arrays[] = { "all?", "each_with_index", "push", "reverse_each", "shift", "each_index", "[]", "[]=", "<<", "include?", "each", "size", "==" };
+    const char *arrays[] = { "all?", "shift", "each_index", "[]", "<<", "include?", "each", "==" };
     for (size_t i = 0; i < sizeof(arrays) / sizeof(arrays[0]); i++) native_guard_primitive(&rb_cArray, arrays[i]);
     native_guard_primitive(&cLiquidVariableLookup, "freeze");
-    native_guard_primitive(&cLiquidRangeLookup, "freeze");
-    native_guard_primitive(&rb_cRange, "freeze");
     native_guard_primitive(&rb_cHash, "[]");
     native_guard_primitive(&rb_cHash, "[]=");
     native_guard_primitive(&rb_cHash, "key?");
-    native_guard_primitive(&rb_cHash, "each");
-    native_guard_primitive(&rb_cHash, "size");
     native_guard_primitive(&rb_cInteger, "<<");
     native_guard_primitive(&rb_cInteger, "|");
-    native_guard_primitive(&rb_cInteger, "&");
-    native_guard_primitive(&rb_cInteger, "<=>");
-    native_guard_primitive(&rb_cInteger, "freeze");
-    native_guard_primitive(&rb_cFloat, "freeze");
     native_guard_primitive(&rb_cNilClass, "==");
     native_guard_primitive(&rb_cRegexp, "===");
-    native_guard_primitive(&rb_cRegexp, "match?");
-    native_guard_primitive(&native_condition_class, "send");
-    native_guard_primitive(&rb_cMatch, "[]");
+    native_guard_primitive(&rb_cRegexp, "match");
     native_guard_primitive(&rb_cObject, "is_a?");
     native_guard_primitive(&rb_cObject, "freeze");
     const char *integers[] = { "+", "-", "==", "!=", "<", ">", ">=" };
     for (size_t i = 0; i < sizeof(integers) / sizeof(integers[0]); i++) native_guard_primitive(&rb_cInteger, integers[i]);
     const char *symbols[] = { "==", "!=", "===" };
     for (size_t i = 0; i < sizeof(symbols) / sizeof(symbols[0]); i++) native_guard_primitive(&rb_cSymbol, symbols[i]);
+    short_primitive_guard_count = primitive_guard_count;
+
+    // The full frontend also handles numeric, bracket, range and keyword
+    // expressions. The short parser rejects these in its syntax preflight.
+    const char *other_strings[] = { "to_f", "=~", "byteslice", "length", "dup", "initialize_copy", "initialize_dup" };
+    for (size_t i = 0; i < sizeof(other_strings) / sizeof(other_strings[0]); i++)
+        native_guard_primitive(&rb_cString, other_strings[i]);
+    const char *other_arrays[] = { "each_with_index", "push", "reverse_each", "[]=", "size" };
+    for (size_t i = 0; i < sizeof(other_arrays) / sizeof(other_arrays[0]); i++)
+        native_guard_primitive(&rb_cArray, other_arrays[i]);
+    native_guard_primitive(&cLiquidRangeLookup, "freeze");
+    native_guard_primitive(&rb_cRange, "freeze");
+    native_guard_primitive(&rb_cHash, "each");
+    native_guard_primitive(&rb_cHash, "size");
+    native_guard_primitive(&rb_cInteger, "&");
+    native_guard_primitive(&rb_cInteger, "<=>");
+    native_guard_primitive(&rb_cInteger, "freeze");
+    native_guard_primitive(&rb_cFloat, "freeze");
+    native_guard_primitive(&rb_cRegexp, "match?");
+    native_guard_primitive(&native_condition_class, "send");
+    native_guard_primitive(&rb_cMatch, "[]");
     id_string_scanner = rb_intern("@string_scanner");
     id_new_native = rb_intern("new");
     id_allocate_native = rb_intern("allocate");
+    id_parser_loop = rb_intern("loop");
     id_disabled_native = rb_intern("@liquid_c_nodes_disabled");
     id_mode_native = rb_intern("@error_mode");
     id_cache_native = rb_intern("@expression_cache");

@@ -207,6 +207,47 @@ module Liquid
           Liquid::C.native_record_stats(context, reason)
         end
       end
+
+      if STANDARD_GUARDS && Liquid::C.respond_to?(:native_register_short_variable_guards, true)
+        original_methods = GUARDS
+        method_reader = Module.instance_method(:instance_method)
+        validate = lambda do
+          original_methods.all? { |owner, name, method, _standard| method_reader.bind_call(owner, name) == method }
+        end
+        method_guards = GUARDS.map do |owner, name, _method, _standard|
+          [owner, name, ![:initialize, :lax_parse_filter_expressions].include?(name)]
+        end
+        method_guards.concat(CONSTRUCTORS.map { |klass, name, _method| [klass.singleton_class, name, true] })
+        shadowed_constants = {
+          Liquid => [:StringScanner],
+          Liquid::Variable => [:Const],
+          Liquid::Parser => [:Lexer, :StringScanner],
+          Liquid::ParseContext => [:Parser, :Expression],
+          Liquid::Expression => [:VariableLookup],
+          Liquid::VariableLookup => [:VariableParser],
+        }.flat_map { |owner, names| names.map { |name| [owner, name, nil, false, nil].freeze } }
+        # Most tokens are read from the tables. The direct reads of DOTDOT,
+        # NUMBER_LITERAL, NUMBER_TABLE, SINGLE_COMPARISON_TOKENS and
+        # COMPARISON_CONTAINS only occur on syntax rejected by the short parser.
+        lexer_constants = [
+          :SPECIAL_TABLE,
+          :WHITESPACE_OR_NOTHING,
+          :EOS,
+          :DOT,
+          :DOT_ORD,
+          :DASH,
+          :TWO_CHARS_COMPARISON_JUMP_TABLE,
+          :COMPARISON_JUMP_TABLE,
+          :NEXT_MATCHER_JUMP_TABLE,
+        ]
+        constants = CONSTANT_GUARDS.select { |owner, name, *| owner != Liquid::Lexer || lexer_constants.include?(name) }
+        constants << [Object, :StringScanner, StringScanner, true, nil].freeze
+        constants.concat(shadowed_constants).freeze
+        if method_reader.owner == Module &&
+            method_reader.original_name == :instance_method && method_reader.source_location.nil?
+          Liquid::C.__send__(:native_register_short_variable_guards, method_guards, constants, validate, StringScanner)
+        end
+      end
     end
   end
 end

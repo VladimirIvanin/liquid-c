@@ -36,18 +36,11 @@ unless have_func("ruby_stack_check")
     abort("Native stack bounds are unavailable on this platform")
   end
 end
-# Link tests against a static libruby can find hidden symbols which extensions
-# cannot resolve at load time (MRI 3.3+). Probe the running process as well.
-def mri_exports?(symbol)
-  return false unless RUBY_ENGINE == "ruby"
-
-  require "fiddle"
-  Fiddle::Handle::DEFAULT[symbol]
-rescue LoadError, Fiddle::DLError
-  false
+# Optional MRI symbols must resolve in the process loading the extension.
+if RUBY_ENGINE == "ruby" && have_macro("RTLD_DEFAULT", "dlfcn.h") &&
+    (have_func("dlsym", "dlfcn.h") || (have_library("dl", "dlsym") && have_func("dlsym", "dlfcn.h")))
+  $defs << "-DLIQUID_HAVE_SHORT_VARIABLE_GUARDS" if RUBY_VERSION.start_with?("3.2.")
 end
-
-have_func("rb_hash_compare_by_id_p") if mri_exports?("rb_hash_compare_by_id_p")
 
 $warnflags&.gsub!("-Wdeclaration-after-statement", "")
 create_makefile("liquid_c")

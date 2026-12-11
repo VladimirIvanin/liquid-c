@@ -59,6 +59,151 @@ class NativeParserTest < Minitest::Test
     assert_equal(1, stats[:accepted])
   end
 
+  def test_short_output_frontend_preserves_hooks_and_diagnostics
+    skip("requires MRI short output guards") unless Liquid::C.respond_to?(:native_register_short_variable_guards, true)
+
+    assert_parser_child(<<~'RUBY')
+      require "liquid/c"
+      source = "{{ item.title | default: 'untitled' | escape }}"
+      render = ->(stats = {}) {
+        Liquid::Template.parse(source, error_mode: :warn, line_numbers: true, native_parser_stats: stats)
+          .render!("item" => { "title" => "<entry>" })
+      }
+      stats = {}
+      abort "short output did not use C" unless render.call(stats) == "&lt;entry&gt;" && stats[:accepted] == 1
+      mixed = "{{ item['title'] | escape }}/{{ item.score | plus: 1 }}/" + source +
+        "/{{ item.title | append: item.suffix | escape }}"
+      stats.clear
+      template = Liquid::Template.parse(mixed, error_mode: :warn, native_parser_stats: stats)
+      abort "mixed output changed" unless template.render!("item" => { "title" => "<entry>", "score" => 2, "suffix" => "!" }) ==
+        "&lt;entry&gt;/3/&lt;entry&gt;/&lt;entry&gt;!"
+      abort "mixed output did not fall back selectively" unless stats == { guard_cost: 2, accepted: 2 }
+
+      original = Liquid::Parser.instance_method(:expression)
+      calls = 0
+      Liquid::Parser.define_method(:expression) do
+        calls += 1
+        original.bind_call(self)
+      end
+      stats.clear
+      abort "parser override skipped" unless render.call(stats) == "&lt;entry&gt;" && calls > 0 && !stats[:accepted]
+      Liquid::Parser.define_method(:expression, original)
+      GC.verify_compaction_references(toward: :empty)
+      stats.clear
+      abort "short output did not recover after GC" unless render.call(stats) == "&lt;entry&gt;" && stats[:accepted] == 1
+
+      lexer = Object.new
+      def lexer.tokenize(scanner)
+        Liquid::Lexer.tokenize(scanner).tap { |tokens| tokens.fetch(2)[1] = "alternate" }
+      end
+      Liquid::Parser.const_set(:Lexer, lexer)
+      stats.clear
+      abort "lexical constant override skipped" unless render.call(stats) == "untitled" && !stats[:accepted]
+      Liquid::Parser.send(:remove_const, :Lexer)
+
+      calls = 0
+      trace = TracePoint.new(:call) { calls += 1 }
+      trace.enable(target: original.bind(Liquid::Parser.new("item")))
+      stats.clear
+      render.call(stats)
+      trace.disable
+      abort "targeted TracePoint skipped" unless calls > 0 && !stats[:accepted]
+
+      fallbacks = 0
+      opts = { line_numbers: true, stats_callbacks: { variable_fallback: -> { fallbacks += 1 } } }
+      invalid = "\n{{ entry. }}"
+      warning = Liquid::Template.parse(invalid, **opts, error_mode: :warn).warnings.fetch(0)
+      abort "warning metadata changed" unless warning.line_number == 2 && warning.message.include?("entry.")
+      begin
+        Liquid::Template.parse(invalid, **opts, error_mode: :strict)
+        abort "strict parse accepted invalid input"
+      rescue Liquid::SyntaxError => error
+        abort "strict error differs" unless error.message == warning.message && error.line_number == 2
+      end
+      abort "unexpected fallback count" unless fallbacks == 1
+    RUBY
+  end
+
+  def test_short_output_frontend_respects_regexp_match
+    skip("requires MRI short output guards") unless Liquid::C.respond_to?(:native_register_short_variable_guards, true)
+
+    assert_parser_child(<<~'RUBY')
+      require "liquid/c"
+      source = "{{ item.title | default: 'untitled' }}"
+      render = ->(stats) {
+        Liquid::Template.parse(source, error_mode: :warn, native_parser_stats: stats)
+          .render!("item" => {})
+      }
+      stats = {}
+      abort "short output did not use C" unless render.call(stats) == "untitled" && stats[:accepted] == 1
+
+      original = Regexp.instance_method(:match)
+      Regexp.define_method(:match) do |*args, &block|
+        if equal?(Liquid::Variable::JustTagAttributes)
+          original.bind_call(/(replacement) (.*)/, "replacement 'changed'")
+        else
+          original.bind_call(self, *args, &block)
+        end
+      end
+      stats.clear
+      abort "JustTagAttributes match override was skipped" unless render.call(stats) == '{"replacement"=>"changed"}' &&
+        !stats[:accepted]
+
+      Regexp.define_method(:match, original)
+      Regexp.send(:private, :match)
+      stats.clear
+      abort "private match did not fall back" unless render.call(stats) == "untitled" && !stats[:accepted]
+    RUBY
+  end
+
+  def test_short_output_frontend_respects_parser_loop
+    skip("requires MRI short output guards") unless Liquid::C.respond_to?(:native_register_short_variable_guards, true)
+
+    assert_parser_child(<<~'RUBY')
+      require "liquid/c"
+      source = "{{ item.title }}"
+      stats = {}
+      parse = -> { Liquid::Template.parse(source, error_mode: :strict, native_parser_stats: stats) }
+      parse.call
+      abort "short output did not use C" unless stats.delete(:accepted) == 1
+
+      expect_error = ->(message) {
+        stats.clear
+        begin
+          parse.call
+          abort "#{message} was skipped"
+        rescue Liquid::SyntaxError => error
+          abort "unexpected parser error" unless error.message.include?(message) && !stats[:accepted]
+        end
+      }
+
+      Liquid::Parser.class_eval do
+        private
+
+        def loop
+          raise Liquid::SyntaxError, "overridden Parser loop"
+        end
+      end
+      expect_error.call("overridden Parser loop")
+      Liquid::Parser.send(:remove_method, :loop)
+
+      Liquid::Parser.send(:protected, :loop)
+      stats.clear
+      abort "protected loop did not fall back" unless
+        parse.call.render!("item" => { "title" => "yes" }) == "yes" && !stats[:accepted]
+      Liquid::Parser.send(:remove_method, :loop)
+
+      original = Kernel.instance_method(:loop)
+      Kernel.define_method(:loop) do |&block|
+        raise Liquid::SyntaxError, "overridden Kernel loop" if is_a?(Liquid::Parser)
+
+        original.bind_call(self, &block)
+      end
+      Kernel.send(:private, :loop)
+      expect_error.call("overridden Kernel loop")
+    RUBY
+  end
+
   def test_constant_changes_invalidate_guards_before_the_ruby_lexer_has_run
     context = Liquid::ParseContext.new(error_mode: :strict)
     Liquid::Variable.new("value", context)

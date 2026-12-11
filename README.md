@@ -36,12 +36,14 @@ receive a tokenizer with a `shift` method. Profiling and the
 Set `Liquid::C.enabled` at application boot when choosing an engine for the
 whole process.
 
-The extension uses only the public C API of MRI: no private symbols are linked,
-so it does not depend on the MRI patch version. All registered objects are GC
-roots that survive heap compaction (`GC.compact`, `Process.warmup`). A registered
-subclass of `Liquid::Include` keeps its own parse and render behavior. To inspect variable parser decisions for a template,
-pass a hash as the `native_parser_stats:` parse option. The parser populates
-it with counts such as `accepted` and `guard_cost`.
+The short variable parser looks up optional MRI 3.2 exports for method identity,
+trace state, and Hash identity when the extension loads. The same build uses
+the portable parser if the running MRI lacks any of those exports.
+Registered objects survive heap compaction (`GC.compact`,
+`Process.warmup`). A registered subclass of `Liquid::Include` keeps its own
+parse and render behavior. To inspect variable parser decisions for a template,
+pass a hash as the `native_parser_stats:` parse option. The parser populates it
+with counts such as `accepted` and `guard_cost`.
 
 Whitespace trimming follows Liquid 5.14.0 by default. Templates that depend on
 historical liquid-c whitespace trimming can opt in during parsing with
