@@ -280,12 +280,22 @@ module Liquid
           ]
           [:strict_parse_with_error_mode_fallback, :strict_parse_with_error_context, :strict2_mode?].each do |name|
             compiler_specs << [
-              Liquid::Variable, name, File.join(source_root, "parser_switching.rb"),
-              name != :strict_parse_with_error_context, Liquid::ParserSwitching,
+              Liquid::Variable,
+              name,
+              File.join(source_root, "parser_switching.rb"),
+              name != :strict_parse_with_error_context,
+              Liquid::ParserSwitching,
             ]
           end
-          [:add_evaluate_expression, :add_find_variable, :add_lookup_guard, :patch_lookup_guard,
-            :add_lookup_command, :add_lookup_key, :add_filter].each do |name|
+          [
+            :add_evaluate_expression,
+            :add_find_variable,
+            :add_lookup_guard,
+            :patch_lookup_guard,
+            :add_lookup_command,
+            :add_lookup_key,
+            :add_filter,
+          ].each do |name|
             compiler_specs << [Liquid::C::BlockBody, name, nil, true]
           end
           compiler_originals = compiler_specs.map do |owner, name, path, _public_call, defining_owner|
@@ -297,13 +307,20 @@ module Liquid
           rescue NameError
             break
           end
-          compiler_guards = compiler_specs.map { |owner, name, _path, public_call| [owner, name, public_call] } if compiler_originals
+          compiler_guards = compiler_specs.map do |owner, name, _path, public_call|
+            [owner, name, public_call]
+          end if compiler_originals
           validate_compiler = lambda do
             compiler_originals.all? { |owner, name, method| method_reader.bind_call(owner, name) == method }
           end if compiler_originals
           Liquid::C.__send__(
-            :native_register_short_variable_guards, method_guards, constants, validate, StringScanner,
-            compiler_guards, validate_compiler,
+            :native_register_short_variable_guards,
+            method_guards,
+            constants,
+            validate,
+            StringScanner,
+            compiler_guards,
+            validate_compiler,
           )
         end
       end

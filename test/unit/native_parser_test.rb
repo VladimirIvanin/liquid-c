@@ -488,7 +488,7 @@ class NativeParserTest < Minitest::Test
   def test_direct_output_respects_hooks_registered_before_liquid_c_load
     skip("requires checked MRI output compiler") unless Liquid::C.respond_to?(:native_compiled_output_count, true)
 
-    assert_parser_child(<<~'RUBY')
+    assert_parser_child(<<~RUBY)
       require "liquid"
       Liquid::Variable.prepend(Module.new do
         def initialize(markup, context)
@@ -545,7 +545,7 @@ class NativeParserTest < Minitest::Test
   def test_direct_output_respects_lookup_command_compilation_hook
     skip("requires checked MRI output compiler") unless Liquid::C.respond_to?(:native_compiled_output_count, true)
 
-    assert_parser_child(<<~'RUBY')
+    assert_parser_child(<<~RUBY)
       require "liquid/c"
       source = "{{ items.size | default: 'unavailable' }}"
       assigns = { "items" => [1, 2] }

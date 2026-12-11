@@ -94,11 +94,10 @@ mise run setup
 mise run check
 ```
 
-Run `mise run test:insales` to check the current working tree on MRI 3.2.11,
-the InSales production version. The task uses rsync to create an isolated build
-under `tmp/`, and runs the unit
-tests and compatibility matrix. A failed run keeps its build and logs for
-inspection. The default `mise run test` uses MRI 3.3.13.
+Run `mise run test:ruby32` to check the current working tree on MRI 3.2.11.
+The task uses rsync to create an isolated build under `tmp/test-ruby32.*` and
+runs the unit tests and compatibility matrix. A failed run keeps its build and
+logs for inspection. The default `mise run test` uses MRI 3.3.13.
 
 On Linux, `bundle exec rake test:compatibility:sanitizers` builds the extension
 with ASan and UBSan. For this check, build MRI with

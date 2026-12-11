@@ -32,7 +32,7 @@ body = Liquid::C::BlockBody.allocate
 Liquid::C.test_fail_assembler_allocation(1)
 begin
   body.send(:initialize, context)
-  abort "initial instruction allocation did not fail"
+  abort("initial instruction allocation did not fail")
 rescue NoMemoryError
   failures += 1
 ensure
@@ -59,7 +59,7 @@ if Liquid::C.respond_to?(:native_compiled_output_count, true)
   Liquid::C.test_fail_assembler_allocation(2)
   begin
     body.parse(tokenizer, context) { |*| }
-    abort "direct output allocation checkpoint did not fail"
+    abort("direct output allocation checkpoint did not fail")
   rescue NoMemoryError
     failures += 1
     raise "failed output published cache entries" unless context.instance_variable_get(:@expression_cache).empty?

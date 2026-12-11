@@ -49,15 +49,15 @@ description = "Compile the extension and run the compatibility suite"
 env = { LIQUID_C_PEDANTIC = "true" }
 run = "bundle exec rake test"
 
-[tasks."test:insales"]
-description = "Run the unit and compatibility suites with the InSales native parser"
+[tasks."test:ruby32"]
+description = "Run the unit and compatibility suites on MRI 3.2.11"
 tools = { ruby = "3.2.11" }
 env = { LIQUID_C_PEDANTIC = "true" }
 shell = "bash -euo pipefail -c"
 run = '''
 mkdir -p tmp
-suite_dir=$(mktemp -d "$PWD/tmp/test-insales.XXXXXX")
-echo "InSales test workspace: $suite_dir"
+suite_dir=$(mktemp -d "$PWD/tmp/test-ruby32.XXXXXX")
+echo "MRI 3.2 test workspace: $suite_dir"
 git ls-files -co --exclude-standard -z | rsync -a --from0 --files-from=- --ignore-missing-args ./ "$suite_dir/"
 cd "$suite_dir"
 bundle check || bundle install
