@@ -59,7 +59,7 @@ typedef struct vm_assembler {
 } vm_assembler_t;
 
 void liquid_define_vm_assembler(void);
-void vm_assembler_init(vm_assembler_t *code);
+void vm_assembler_init(vm_assembler_t *code, size_t instruction_capacity);
 #ifdef LIQUID_C_TEST_ALLOC_FAILURES
 void vm_assembler_allocation_checkpoint(void);
 #else
@@ -111,9 +111,27 @@ static inline void vm_assembler_write_opcode(vm_assembler_t *code, enum opcode o
     c_buffer_write_byte(&code->instructions, op);
 }
 
+static inline st_table *vm_assembler_constants_table(vm_assembler_t *code)
+{
+    if (!code->constants_table) {
+        vm_assembler_allocation_checkpoint();
+        code->constants_table = st_init_numtable();
+    }
+    return code->constants_table;
+}
+
+static inline void vm_assembler_reserve_constant(vm_assembler_t *code)
+{
+    if (!code->constants.data) {
+        vm_assembler_allocation_checkpoint();
+        code->constants = c_buffer_allocate(8 * sizeof(VALUE));
+    }
+    c_buffer_reserve_for_write(&code->constants, sizeof(VALUE));
+}
+
 static inline uint32_t vm_assembler_write_ruby_constant(vm_assembler_t *code, VALUE constant)
 {
-    st_table *constants_table = code->constants_table;
+    st_table *constants_table = vm_assembler_constants_table(code);
     st_data_t index_value;
 
     if (st_lookup(constants_table, constant, &index_value)) {
@@ -125,7 +143,7 @@ static inline uint32_t vm_assembler_write_ruby_constant(vm_assembler_t *code, VA
         }
 
         // A failed growth must not publish an index without a constant slot.
-        c_buffer_reserve_for_write(&code->constants, sizeof(VALUE));
+        vm_assembler_reserve_constant(code);
         st_insert(constants_table, constant, index);
         c_buffer_write(&code->constants, &constant, sizeof(VALUE));
         return (uint32_t)index;
@@ -287,6 +305,7 @@ static inline void vm_assembler_add_unique_variable(vm_assembler_t *code, VALUE 
     // Its slot participates in marking and relocation, but needs no dedup key.
     size_t index = c_buffer_size(&code->constants) / sizeof(VALUE);
     if (index > UINT32_MAX) rb_raise(rb_eRangeError, "Too many bytecode constants");
+    vm_assembler_reserve_constant(code);
     c_buffer_write_ruby_value(&code->constants, variable);
     vm_assembler_add_variable_metadata(code, line, (uint32_t)index);
 }

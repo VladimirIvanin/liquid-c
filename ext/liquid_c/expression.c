@@ -36,7 +36,7 @@ VALUE expression_new(VALUE klass, expression_t **expression_ptr)
     expression_t *expression;
     VALUE obj = TypedData_Make_Struct(klass, expression_t, &expression_data_type, expression);
     *expression_ptr = expression;
-    vm_assembler_init(&expression->code);
+    vm_assembler_init(&expression->code, 8);
     return obj;
 }
 

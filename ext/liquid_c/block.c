@@ -46,6 +46,7 @@ static void block_body_mark(void *ptr)
         rb_gc_mark(body->as.compiled.nodelist);
     } else {
         rb_gc_mark(body->as.intermediate.parse_context);
+        rb_gc_mark(body->as.intermediate.token_source);
         if (body->as.intermediate.vm_assembler_pool)
             rb_gc_mark(body->as.intermediate.vm_assembler_pool->self);
         if (body->as.intermediate.code)
@@ -88,6 +89,7 @@ static VALUE block_body_allocate(VALUE klass)
     VALUE obj = TypedData_Make_Struct(klass, block_body_t, &block_body_data_type, body);
 
     body->compiled = false;
+    body->as.intermediate.token_source = Qnil;
     body->as.intermediate.blank = true;
     body->as.intermediate.render_score = 0;
     body->as.intermediate.vm_assembler_pool = NULL;
@@ -106,7 +108,8 @@ static VALUE block_body_initialize(VALUE self, VALUE parse_context)
         rb_raise(rb_eRuntimeError, "Liquid::C::BlockBody is already initialized");
 
     body->as.intermediate.parse_context = parse_context;
-    body->as.intermediate.vm_assembler_pool = parse_context_get_vm_assembler_pool(parse_context);
+    VALUE document = parse_context_get_document_body(parse_context);
+    body->as.intermediate.vm_assembler_pool = document_body_take_assembler_pool(document);
     body->as.intermediate.code = vm_assembler_pool_alloc_assembler(body->as.intermediate.vm_assembler_pool);
     vm_assembler_add_leave(body->as.intermediate.code);
 
@@ -136,9 +139,11 @@ static VALUE block_body_initialize_copy(VALUE self, VALUE other)
         body->as.intermediate.code = dest;
         c_buffer_concat(&dest->instructions, &src->instructions);
         c_buffer_concat(&dest->constants, &src->constants);
-        st_table *table = st_copy(src->constants_table);
-        st_free_table(dest->constants_table);
-        dest->constants_table = table;
+        if (src->constants_table) {
+            st_table *table = st_copy(src->constants_table);
+            if (dest->constants_table) st_free_table(dest->constants_table);
+            dest->constants_table = table;
+        }
         dest->max_stack_size = src->max_stack_size;
         dest->stack_size = src->stack_size;
         dest->protected_stack_size = src->protected_stack_size;
@@ -193,7 +198,12 @@ static tag_markup_t internal_block_body_parse(VALUE body_obj, block_body_t *body
         if (!NIL_P(token_start_line_number)) {
             rb_ivar_set(parse_context->ruby_obj, id_ivar_line_number, token_start_line_number);
         }
+        VALUE token_source = tokenizer->source;
+        // A line-number hook can replace the tokenizer source while the
+        // current token still refers to bytes in the original string.
+        body->as.intermediate.token_source = token_source;
         tokenizer_next(tokenizer, &token);
+        if (token.called_ruby) variable_guard->valid = false;
 
         switch (token.type) {
             case TOKENIZER_TOKEN_NONE:
@@ -244,13 +254,13 @@ static tag_markup_t internal_block_body_parse(VALUE body_obj, block_body_t *body
             case TOKEN_VARIABLE:
             {
                 variable_parse_args_t parse_args = {
-                    .source = tokenizer->source,
+                    .source = token_source,
                     .markup = token.str_trimmed,
                     .markup_end = token.str_trimmed + token.len_trimmed,
                     .code = body->as.intermediate.code,
                     .code_obj = body_obj,
                     .parse_context = parse_context->ruby_obj,
-                    .guard = variable_guard,
+                    .guard = CLASS_OF(body_obj) == native_block_body_class ? variable_guard : NULL,
                 };
                 internal_variable_compile(&parse_args, token_start_line_number);
                 render_score_increment += 1;
@@ -259,6 +269,7 @@ static tag_markup_t internal_block_body_parse(VALUE body_obj, block_body_t *body
             }
             case TOKEN_TAG:
             {
+                variable_guard->valid = false;
                 const char *start = token.str_trimmed, *end = token.str_trimmed + token.len_trimmed;
 
                 // Imitate \s*(\w+)\s*(.*)? regex
@@ -290,6 +301,7 @@ static tag_markup_t internal_block_body_parse(VALUE body_obj, block_body_t *body
                     liquid_parse_frame_t frame = { body_obj, body, parse_context, *tokenizer, { Qnil, Qnil } };
                     tokenizer_setup_for_liquid_tag(tokenizer, markup_start, end, line_number);
                     rb_ensure(parse_liquid_body, (VALUE)&frame, restore_liquid_tokenizer, (VALUE)&frame);
+                    variable_guard->valid = false;
                     unknown_tag = frame.result;
                     if (unknown_tag.name != Qnil) {
                         variable_guard->valid = false;
@@ -335,8 +347,12 @@ static tag_markup_t internal_block_body_parse(VALUE body_obj, block_body_t *body
                 VALUE new_tag = control_try_parse(tag_class, tag_name, markup, &args, parse_context);
                 if (new_tag == Qundef) {
                     variable_guard->valid = false;
-                    new_tag = rb_funcall(tag_class, intern_parse, 4,
-                        tag_name, markup, parse_context->tokenizer_obj, parse_context->ruby_obj);
+                    new_tag = native_warn_tag_header(tag_class, tag_name, markup, parse_context->ruby_obj);
+                    if (new_tag == Qundef)
+                        new_tag = rb_funcall(tag_class, intern_parse, 4,
+                            tag_name, markup, parse_context->tokenizer_obj, parse_context->ruby_obj);
+                    else
+                        rb_funcallv_public(new_tag, intern_parse, 1, &parse_context->tokenizer_obj);
                 }
                 if (body->as.intermediate.blank) {
                     VALUE blank;
@@ -368,6 +384,7 @@ static tag_markup_t internal_block_body_parse(VALUE body_obj, block_body_t *body
         }
     }
 loop_break:
+    body->as.intermediate.token_source = Qnil;
     RB_GC_GUARD(body_obj);
     RB_GC_GUARD(environment);
     body->as.intermediate.render_score += render_score_increment;
@@ -739,7 +756,8 @@ static VALUE block_body_render_to_output_buffer(VALUE self, VALUE context, VALUE
     document_body_entry_t *entry = &body->as.compiled.document_body_entry;
     document_body_ensure_compile_finished(entry->body);
 
-    liquid_vm_render(document_body_get_block_body_header_ptr(entry), document_body_get_constants_ptr(entry), context, output, &body->as.compiled.nodelist);
+    liquid_vm_render(document_body_get_block_body_header_ptr(entry), document_body_get_constants_ptr(entry), context,
+        output, &body->as.compiled.nodelist, entry->body);
     // The VM holds raw pointers into the memory owned by self for the whole render.
     RB_GC_GUARD(self);
     return output;

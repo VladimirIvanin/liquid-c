@@ -1,6 +1,7 @@
 #include "liquid.h"
 #include "mri_compat.h"
 #include "parser.h"
+#include "parse_context.h"
 #include "document_body.h"
 #include "variable.h"
 #include <stdlib.h>
@@ -14,10 +15,9 @@ static VALUE (*native_hash_compare_by_id)(VALUE);
 // refer to an owned, pinned string; no pointer survives an allocation.
 typedef struct {
     VALUE source, cache, pending;
-    // Conditions and fused outputs use disjoint parsing operations.
-    union { VALUE condition_literals; VALUE pending_value; };
-    VALUE variable_name, variable_filters;
-    bool literals_checked, guarded, compact_pending;
+    VALUE markup, context, line;
+    VALUE condition_literals, pending_value;
+    bool literals_checked, guarded, compact_pending, tag_header;
     size_t initial_gc_count;
     size_t position, length, start, end;
     int token, operation;
@@ -34,9 +34,18 @@ static ID id_options_native, id_stats_native, id_enabled_native, id_parse_contex
 static VALUE native_context_class, native_case_class, native_if_class, native_unless_class, native_for_class;
 static VALUE native_original_if, native_original_for;
 static bool native_variable_ready;
+static ID native_string_match, native_empty_array;
+static VALUE native_const_class;
+static int (*native_public_const_defined)(VALUE, ID);
 static VALUE native_expression_class, native_parser_class, native_condition_class, native_literals, native_unbound_class;
 static VALUE native_hash_readers[3];
 enum { HASH_IDENTITY_READER, HASH_DEFAULT_PROC_READER, HASH_DEFAULT_READER };
+
+static bool native_empty_filter_args_public(void)
+{
+    return native_public_const_defined && !NIL_P(native_const_class) &&
+        native_public_const_defined(native_const_class, native_empty_array);
+}
 
 #ifndef HAVE_RB_AUTOLOAD_P
 static VALUE native_autoload_reader = Qnil;
@@ -229,6 +238,13 @@ static bool native_word_bytes(native_parser_t *p, const char *word, size_t lengt
 
 static VALUE native_key(native_parser_t *p, size_t start, size_t end)
 {
+    if (p->guarded) {
+        const char *source = RSTRING_PTR(p->source);
+        while (end > start && native_space((unsigned char)source[end - 1])) end--;
+        size_t position = start;
+        while (position < end && !native_space((unsigned char)source[position])) position++;
+        if (position == end) return native_slice(p, start, end);
+    }
     VALUE key = rb_str_new(NULL, (long)(end - start));
     // Reserve once, then copy without allocating while a pointer is in use.
     char *out = RSTRING_PTR(key);
@@ -271,10 +287,14 @@ static VALUE native_cached(native_parser_t *p, size_t start, size_t end, VALUE v
     if (NIL_P(p->cache)) return value;
     VALUE key = NIL_P(cache_key) ? native_key(p, start, end) : cache_key;
     if (native_gc_changed(p)) return Qundef;
-    VALUE previous = rb_hash_lookup2(p->cache, key, Qundef);
-    if (previous != Qundef) return previous;
-    previous = native_pending_lookup(p, key);
-    if (previous != Qundef) return previous;
+    // The guarded compiler only reaches this point with a supplied key
+    // after a miss. Its grammar has no nested cacheable expressions.
+    if (!p->code || NIL_P(cache_key)) {
+        VALUE previous = rb_hash_lookup2(p->cache, key, Qundef);
+        if (previous != Qundef) return previous;
+        previous = native_pending_lookup(p, key);
+        if (previous != Qundef) return previous;
+    }
     rb_obj_freeze(key);
     // Most fused outputs introduce one cache entry. Keep its key and value
     // on the parser stack; promote to a Hash for multiple distinct entries.
@@ -283,6 +303,10 @@ static VALUE native_cached(native_parser_t *p, size_t start, size_t end, VALUE v
         p->pending_value = value;
         return value;
     }
+    // The direct compiler commits only one insertion into the live cache.
+    // Leave expressions requiring multiple new entries to the normal path.
+    if (p->code) return Qundef;
+    if (p->tag_header) return Qundef;
     if (NIL_P(p->pending) || (p->compact_pending && RB_TYPE_P(p->pending, T_STRING))) {
         VALUE previous_key = p->pending;
         p->pending = rb_hash_new();
@@ -313,41 +337,28 @@ static bool native_compile_cached(vm_assembler_t *code, VALUE value, size_t gc)
         VALUE name = rb_ivar_get(value, id_name);
         VALUE lookups = rb_ivar_get(value, id_lookups);
         VALUE commands = rb_ivar_get(value, id_commands);
-        if (CLASS_OF(lookups) != rb_cArray || !RB_FIXNUM_P(commands) || RARRAY_LEN(lookups) > 60 || RARRAY_LEN(lookups) > (long)(sizeof(unsigned long) * CHAR_BIT)) return false;
-        if (CLASS_OF(name) == rb_cString) vm_assembler_add_find_static_variable(code, name);
-        else {
-            if (!native_compile_cached(code, name, gc)) return false;
-            vm_assembler_add_find_variable(code);
-        }
+        if (CLASS_OF(name) != rb_cString || CLASS_OF(lookups) != rb_cArray || !RB_FIXNUM_P(commands) ||
+            RARRAY_LEN(lookups) > 60 || RARRAY_LEN(lookups) > (long)(sizeof(unsigned long) * CHAR_BIT)) return false;
+        vm_assembler_add_find_static_variable(code, name);
         size_t guards[60];
         long count = RARRAY_LEN(lookups);
         for (long i = 0; i < count; i++) {
             if (gc != liquid_gc_count()) return false;
             VALUE key = RARRAY_AREF(lookups, i);
+            if (CLASS_OF(key) != rb_cString) return false;
             if (((unsigned long)FIX2LONG(commands) >> i) & 1) {
-                if (CLASS_OF(key) != rb_cString) return false;
                 vm_assembler_add_lookup_command(code, key);
-            } else if (CLASS_OF(key) == rb_cString) vm_assembler_add_lookup_const_key(code, key);
-            else {
-                if (!native_compile_cached(code, key, gc)) return false;
-                vm_assembler_add_lookup_key(code);
-            }
+            } else vm_assembler_add_lookup_const_key(code, key);
             if (i + 1 < count) guards[i] = vm_assembler_add_lookup_guard(code);
         }
         for (long i = 0; i + 1 < count; i++) vm_assembler_patch_lookup_guard(code, guards[i]);
         return true;
     }
-    if (CLASS_OF(value) == cLiquidRangeLookup) {
-        if (!native_compile_cached(code, rb_ivar_get(value, id_start), gc) ||
-            !native_compile_cached(code, rb_ivar_get(value, id_end), gc)) return false;
-        vm_assembler_add_new_int_range(code);
-        return true;
-    }
-    if (NIL_P(value) || value == Qtrue || value == Qfalse || RB_INTEGER_TYPE_P(value) ||
-        CLASS_OF(value) == rb_cString || CLASS_OF(value) == rb_cFloat || CLASS_OF(value) == rb_cRange) {
+    if (RB_SPECIAL_CONST_P(value) || CLASS_OF(value) == rb_cString) {
         // A cached literal with an evaluate/compile hook is observable too.
-        if (rb_method_boundp(CLASS_OF(value), id_compile_evaluate, 0) ||
-            rb_method_boundp(CLASS_OF(value), id_evaluate, 0)) return false;
+        if (!RB_SPECIAL_CONST_P(value) &&
+            (!liquid_method_basic_definition_p(CLASS_OF(value), rb_intern("respond_to_missing?")) ||
+             rb_method_boundp(CLASS_OF(value), id_evaluate, 0))) return false;
         vm_assembler_add_push_literal(code, value);
         return true;
     }
@@ -359,13 +370,17 @@ static VALUE native_expression(native_parser_t *p);
 static bool native_validate_expression(native_parser_t *p)
 {
     if (liquid_stack_check()) {
-        if (p->code || p->operation == N_SHORT_VARIABLE) return false;
+        if (p->code || p->operation == N_SHORT_VARIABLE || p->tag_header) return false;
         rb_raise(rb_eSysStackError, "stack level too deep");
     }
-    // Short output expressions use only dotted lookups and quoted strings.
-    // The full Ruby parser handles ranges, bracket expressions and numerics.
+    // The short parser also accepts small unsigned integers and quoted
+    // lookup keys. Ranges, dynamic keys and other numbers use the Ruby path.
     bool short_variable = p->operation == N_SHORT_VARIABLE;
-    if (short_variable && p->token != N_ID && p->token != N_STRING) return false;
+    bool short_integer = short_variable && !p->tag_header && p->token == N_NUMBER && p->end - p->start <= 9 &&
+        native_digit(RSTRING_PTR(p->source)[p->start]) &&
+        !memchr(RSTRING_PTR(p->source) + p->start, '.', p->end - p->start);
+    if ((short_variable || p->tag_header) && p->token != N_ID && p->token != N_STRING &&
+        !(p->tag_header && p->token == N_NUMBER) && !short_integer) return false;
     if (p->token == N_NUMBER || p->token == N_STRING) { native_next(p); return true; }
     if (p->token == '(') {
         native_next(p);
@@ -385,12 +400,21 @@ static bool native_validate_expression(native_parser_t *p)
     } else return false;
     size_t lookups = 0;
     while (p->token == '.' || p->token == '[') {
-        if (short_variable && p->token == '[') return false;
-        if (p->code && ++lookups > 60) return false;
+        if (p->code && (++lookups > 60 || lookups > sizeof(unsigned long) * CHAR_BIT - 2)) return false;
         bool dot = p->token == '.';
         native_next(p);
         if (dot) {
             if (p->token != N_ID) return false;
+        } else if (short_variable && !p->tag_header) {
+            if (p->token != N_STRING) return false;
+            // VariableParser scans brackets even inside a quoted key.
+            const char *key = RSTRING_PTR(p->source) + p->start;
+            size_t length = p->end - p->start;
+            if (memchr(key, '[', length) || memchr(key, ']', length)) return false;
+            native_next(p);
+            if (p->token != ']') return false;
+        } else if (short_variable || p->tag_header) {
+            return false;
         } else if (!native_validate_expression(p) || p->token != ']') return false;
         native_next(p);
     }
@@ -407,6 +431,7 @@ static bool native_validate_variable(native_parser_t *p, native_parser_t *name)
         if (p->token != N_ID || native_word(p, "contains")) return false;
         native_next(p);
         if (p->token == ':') {
+            if (p->tag_header) return false;
             native_next(p);
             while (true) {
                 if (p->token == N_ID) {
@@ -450,7 +475,6 @@ static VALUE native_expression_probed(native_parser_t *p, const native_parser_t 
                 VALUE found = rb_hash_lookup2(p->cache, key, Qundef);
                 if (found == Qundef) found = native_pending_lookup(p, key);
                 if (found != Qundef) {
-                    if (p->code && !native_compile_cached(p->code, found, p->initial_gc_count)) return Qundef;
                     p->position = probe.position;
                     p->start = probe.start;
                     p->end = probe.end;
@@ -463,10 +487,14 @@ static VALUE native_expression_probed(native_parser_t *p, const native_parser_t 
     if (p->token == N_STRING) {
         VALUE value = native_slice(p, start + 1, p->end - 1);
         native_next(p);
-        if (p->code) vm_assembler_add_push_literal(p->code, value);
         return value;
     }
     if (p->token == N_NUMBER) {
+        if (p->operation == N_SHORT_VARIABLE && !p->tag_header) {
+            ID freeze = rb_intern("freeze");
+            if (!liquid_method_basic_definition_p(rb_cInteger, freeze) || rb_method_boundp(rb_cInteger, freeze, 3) != 1)
+                return Qundef;
+        }
         VALUE text = native_slice(p, start, p->end);
         bool floating = memchr(RSTRING_PTR(text), '.', RSTRING_LEN(text)) != NULL;
         if (floating && RSTRING_LEN(text) > 64) return Qundef;
@@ -478,12 +506,9 @@ static VALUE native_expression_probed(native_parser_t *p, const native_parser_t 
         native_next(p);
         value = native_cached(p, start, end, value, cache_key);
         if (value == Qundef) return Qundef;
-        if (p->code && !native_compile_cached(p->code, value, p->initial_gc_count)) return Qundef;
         return value;
     }
     if (p->token == '(') {
-        vm_assembler_t *code = p->code;
-        p->code = NULL;
         native_next(p);
         VALUE first = native_expression(p);
         if (first == Qundef || p->token != N_DOTDOT) return Qundef;
@@ -514,9 +539,6 @@ static VALUE native_expression_probed(native_parser_t *p, const native_parser_t 
             range = rb_range_new(begin, end_value, false);
         } else return Qundef;
         range = native_cached(p, start, end, range, cache_key);
-        p->code = code;
-        if (range == Qundef) return Qundef;
-        if (code && !native_compile_cached(code, range, p->initial_gc_count)) return Qundef;
         return range;
     }
     VALUE name;
@@ -537,30 +559,24 @@ static VALUE native_expression_probed(native_parser_t *p, const native_parser_t 
         name = native_slice(p, start, p->end);
         native_next(p);
         if (literal && p->token != '.' && p->token != '[') {
-            if (p->code && !native_compile_cached(p->code, literal_value, p->initial_gc_count)) return Qundef;
             return literal_value;
         }
-        if (p->code) vm_assembler_add_find_static_variable(p->code, name);
     } else if (p->token == '[') {
         native_next(p);
         name = native_expression(p);
         if (name == Qundef || p->token != ']') return Qundef;
         native_next(p);
-        if (p->code) vm_assembler_add_find_variable(p->code);
     } else return Qundef;
 
     VALUE lookups = rb_ary_new();
     VALUE commands = INT2FIX(0);
-    size_t guards[60], guard_count = 0;
     while (p->token == '.' || p->token == '[') {
         bool command = p->token == '.';
-        bool command_key = false;
         native_next(p);
         VALUE key;
         if (command) {
             if (p->token != N_ID) return Qundef;
             if (native_word(p, "size") || native_word(p, "first") || native_word(p, "last")) {
-                command_key = true;
                 size_t index = (size_t)RARRAY_LEN(lookups);
                 VALUE bit = index < sizeof(unsigned long) * CHAR_BIT - 2 ? ULONG2NUM(1UL << index) :
                     liquid_big_lshift(rb_uint2big(1), SIZET2NUM(index));
@@ -569,24 +585,13 @@ static VALUE native_expression_probed(native_parser_t *p, const native_parser_t 
             }
             key = native_slice(p, p->start, p->end);
             native_next(p);
-            if (p->code) {
-                if (command_key) vm_assembler_add_lookup_command(p->code, key);
-                else vm_assembler_add_lookup_const_key(p->code, key);
-            }
         } else {
             key = native_expression(p);
             if (key == Qundef || p->token != ']') return Qundef;
             native_next(p);
-            if (p->code) vm_assembler_add_lookup_key(p->code);
         }
         rb_ary_push(lookups, key);
-        if (p->code && (p->token == '.' || p->token == '[')) {
-            if (guard_count == 60) return Qundef;
-            guards[guard_count++] = vm_assembler_add_lookup_guard(p->code);
-        }
     }
-    if (p->code)
-        for (size_t i = 0; i < guard_count; i++) vm_assembler_patch_lookup_guard(p->code, guards[i]);
     VALUE value = rb_obj_alloc(cLiquidVariableLookup);
     rb_ivar_set(value, id_name, name);
     rb_ivar_set(value, id_lookups, lookups);
@@ -706,6 +711,8 @@ static bool native_validate_for(native_parser_t *p)
     native_next(p);
     if (!native_validate_expression(p)) return false;
     if (p->token == N_ID && native_word(p, "reversed")) native_next(p);
+    if (p->token != N_END && (!liquid_method_basic_definition_p(rb_cString, native_string_match) ||
+        rb_method_boundp(rb_cString, native_string_match, 3) != 1)) return false;
     while (p->token == ',' || p->token == N_ID) {
         if (p->token == ',') native_next(p);
         if (p->token != N_ID || (!native_word(p, "offset") && !native_word(p, "limit"))) return false;
@@ -841,31 +848,22 @@ static VALUE native_set_parser_test_callback(VALUE self, VALUE callback)
 }
 #endif
 
-typedef struct { vm_assembler_t *code; bool valid; size_t gc; } native_keyword_compile_t;
-
-static int native_compile_keyword(VALUE key, VALUE value, VALUE opaque)
-{
-    native_keyword_compile_t *compile = (void *)opaque;
-    compile->valid = native_compile_cached(compile->code, key, compile->gc) && native_compile_cached(compile->code, value, compile->gc);
-    return compile->valid ? ST_CONTINUE : ST_STOP;
-}
-
 static VALUE native_variable_body_probed(VALUE opaque, const native_parser_t *validated_name)
 {
+    native_parser_t *p = (void *)opaque;
 #ifdef LIQUID_C_TEST_ALLOC_FAILURES
-    if (!NIL_P(native_parser_test_callback)) {
+    if (!p->code && !NIL_P(native_parser_test_callback)) {
         VALUE callback = native_parser_test_callback;
         native_parser_test_callback = Qnil;
         rb_proc_call(callback, rb_ary_new());
         RB_GC_GUARD(callback);
     }
 #endif
-    native_parser_t *p = (void *)opaque;
     if (p->operation == 1) return native_condition_body(p);
     if (p->operation == 2) return native_for_body(p);
     if (p->operation == 3) return native_single_expression_body(p);
     if (p->operation == 4) return native_include_body(p);
-    if (!p->code && !validated_name) {
+    if (!validated_name) {
         native_parser_t probe = *p;
         if (!native_validate_variable(&probe, NULL)) return Qnil;
     }
@@ -874,28 +872,14 @@ static VALUE native_variable_body_probed(VALUE opaque, const native_parser_t *va
     bool empty = p->token == N_END;
     VALUE name = empty ? Qnil : native_expression_probed(p, validated_name, Qnil);
     if (name == Qundef) return Qnil;
-    if (p->code && empty) vm_assembler_add_push_nil(p->code);
-    VALUE filters = p->code ? Qnil : rb_ary_new();
+    if (p->code && !native_compile_cached(p->code, name, p->initial_gc_count)) return Qnil;
+    VALUE filters = rb_ary_new();
     while (p->token == '|') {
         native_next(p);
         if (p->token != N_ID || native_word(p, "contains")) return Qnil;
-        VALUE filter_name;
-        if (p->code) {
-            // Preserve collectable symbols for names absent from the method table.
-            filter_name = rb_check_symbol_cstr(RSTRING_PTR(p->source) + p->start,
-                (long)(p->end - p->start), utf8_encoding);
-            if (NIL_P(filter_name)) filter_name = rb_str_intern(native_slice(p, p->start, p->end));
-        } else filter_name = native_slice(p, p->start, p->end);
+        VALUE filter_name = native_slice(p, p->start, p->end);
         native_next(p);
-        VALUE args = p->code ? Qnil : rb_ary_new(), kwargs = Qnil;
-        long count = 0, filter_offset = 0;
-        if (p->code) {
-            if (NIL_P(filters)) filters = rb_ary_new();
-            filter_offset = RARRAY_LEN(filters);
-            rb_ary_push(filters, filter_name);
-            rb_ary_push(filters, Qnil);
-            rb_ary_push(filters, Qnil);
-        }
+        VALUE args = rb_ary_new(), kwargs = Qnil;
         if (p->token == ':') {
             native_next(p);
             while (true) {
@@ -904,19 +888,17 @@ static VALUE native_variable_body_probed(VALUE opaque, const native_parser_t *va
                     native_parser_t saved = *p;
                     native_next(p);
                     if (p->token == ':') {
+                        if (p->code) return Qnil;
                         keyword = native_slice(p, saved.start, saved.end);
                         native_next(p);
                     }
                     else { *p = saved; keyword = Qnil; }
                 }
-                vm_assembler_t *code = p->code;
-                if (!NIL_P(keyword)) p->code = NULL;
                 VALUE arg = native_expression(p);
-                p->code = code;
                 if (arg == Qundef) return Qnil;
                 if (NIL_P(keyword)) {
-                    rb_ary_push(p->code ? filters : args, arg);
-                    count++;
+                    if (p->code && !native_compile_cached(p->code, arg, p->initial_gc_count)) return Qnil;
+                    rb_ary_push(args, arg);
                 }
                 else {
                     if (NIL_P(kwargs)) kwargs = rb_hash_new();
@@ -926,34 +908,18 @@ static VALUE native_variable_body_probed(VALUE opaque, const native_parser_t *va
                 if (p->token != ',') break;
                 native_next(p);
             }
-        }
+        } else if (!native_empty_filter_args_public()) return Qnil;
         if (p->code) {
-            long argc = count;
-            if (argc + (NIL_P(kwargs) ? 0 : 1) > 254 || (!NIL_P(kwargs) && RHASH_SIZE(kwargs) > 255)) return Qnil;
-            if (!NIL_P(kwargs)) {
-                native_keyword_compile_t compile = { p->code, true, p->initial_gc_count };
-                rb_hash_foreach(kwargs, native_compile_keyword, (VALUE)&compile);
-                if (!compile.valid) return Qnil;
-                vm_assembler_add_hash_new(p->code, RHASH_SIZE(kwargs));
-                argc++;
-            }
-            vm_assembler_add_filter(p->code, filter_name, (size_t)argc);
+            long argc = RARRAY_LEN(args);
+            if (argc > 254) return Qnil;
+            vm_assembler_add_filter(p->code, rb_str_intern(filter_name), (size_t)argc);
         }
-        if (p->code) {
-            rb_ary_store(filters, filter_offset + 1, LONG2NUM(count));
-            rb_ary_store(filters, filter_offset + 2, kwargs);
-        } else {
-            VALUE filter = rb_ary_new_from_args(2, filter_name, args);
-            if (!NIL_P(kwargs)) rb_ary_push(filter, kwargs);
-            rb_ary_push(filters, filter);
-        }
+        VALUE filter = rb_ary_new_from_args(2, filter_name, args);
+        if (!NIL_P(kwargs)) rb_ary_push(filter, kwargs);
+        rb_ary_push(filters, filter);
     }
     if (p->token != N_END) return Qnil;
-    if (p->code) {
-        p->variable_name = name;
-        p->variable_filters = filters;
-        return Qtrue;
-    }
+    if (p->code) return variable_from_parse(p->markup, p->context, p->line, name, filters);
     return rb_ary_new_from_args(3, name, filters, p->pending);
 }
 
@@ -1068,37 +1034,95 @@ static const struct rb_method_entry_struct *(*short_method_entry)(VALUE, ID);
 static const rb_event_flag_t *short_event_flags;
 static const unsigned int *short_local_events;
 static VALUE short_methods, short_constants, short_validator, short_scanner_class;
-static ID short_document_id, short_cache_option, short_accepted, short_modes[3];
-static size_t short_guard_gc;
-static bool short_guards_valid;
+static VALUE output_methods, output_validator;
+static ID short_document_id, short_cache_option, short_accepted, short_modes[3], output_stats_callbacks;
 #define SHORT_METHOD_LIMIT 64
 #define SHORT_CONSTANT_LIMIT 64
-static uintptr_t short_entries[SHORT_METHOD_LIMIT];
-static struct { ID name; bool public_call; } short_method_specs[SHORT_METHOD_LIMIT];
+typedef struct {
+    uintptr_t entries[SHORT_METHOD_LIMIT];
+    struct { ID name; bool public_call; } specs[SHORT_METHOD_LIMIT];
+    size_t gc;
+    bool valid;
+} short_method_guards_t;
+static short_method_guards_t short_method_guards, output_method_guards;
 static ID short_constant_names[SHORT_CONSTANT_LIMIT];
+
+enum { WARN_IF, WARN_FOR, WARN_ASSIGN, WARN_TAG_COUNT };
+static struct {
+    VALUE klass, methods, validator, constants;
+    short_method_guards_t guard;
+} warn_tags[WARN_TAG_COUNT];
+static ID warn_tag_name, warn_tag_markup, warn_tag_blank, warn_tag_blocks;
+static ID warn_tag_to, warn_tag_from, warn_tag_for_block, warn_tag_else_block, warn_tag_new_body, warn_tag_attach;
+static VALUE warn_base_tag, warn_base_block;
+
+#ifdef LIQUID_C_TEST_ALLOC_FAILURES
+static size_t warn_tag_counts[WARN_TAG_COUNT];
+static VALUE warn_tag_test_callback = Qnil;
+
+static VALUE native_set_warn_tag_test_callback(VALUE self, VALUE callback)
+{
+    if (!NIL_P(callback) && !rb_obj_is_proc(callback)) rb_raise(rb_eTypeError, "expected Proc or nil");
+    warn_tag_test_callback = callback;
+    return callback;
+}
+
+static VALUE native_warn_tag_counts(VALUE self)
+{
+    return rb_ary_new_from_args(3, SIZET2NUM(warn_tag_counts[WARN_IF]), SIZET2NUM(warn_tag_counts[WARN_FOR]),
+        SIZET2NUM(warn_tag_counts[WARN_ASSIGN]));
+}
+#endif
 
 static bool short_variable_tracing(void)
 {
     return *short_event_flags || *short_local_events;
 }
 
-static VALUE native_register_short_variable_guards(VALUE self, VALUE methods, VALUE constants, VALUE validator, VALUE scanner)
+static bool short_register_methods(VALUE methods, short_method_guards_t *guards)
 {
-    if (!NIL_P(short_methods)) return Qnil;
     Check_Type(methods, T_ARRAY);
-    Check_Type(constants, T_ARRAY);
-    Check_Type(scanner, T_CLASS);
-    if (!rb_obj_is_proc(validator)) rb_raise(rb_eTypeError, "expected guard validator Proc");
-    if (RARRAY_LEN(methods) > SHORT_METHOD_LIMIT || RARRAY_LEN(constants) > SHORT_CONSTANT_LIMIT) return Qnil;
+    if (RARRAY_LEN(methods) > SHORT_METHOD_LIMIT) return false;
     for (long i = 0; i < RARRAY_LEN(methods); i++) {
         VALUE spec = RARRAY_AREF(methods, i);
         Check_Type(spec, T_ARRAY);
         if (RARRAY_LEN(spec) != 3 || (!RB_TYPE_P(RARRAY_AREF(spec, 0), T_CLASS) &&
-            !RB_TYPE_P(RARRAY_AREF(spec, 0), T_MODULE)) || !SYMBOL_P(RARRAY_AREF(spec, 1))) return Qnil;
-        short_method_specs[i].name = SYM2ID(RARRAY_AREF(spec, 1));
-        short_method_specs[i].public_call = RTEST(RARRAY_AREF(spec, 2));
+            !RB_TYPE_P(RARRAY_AREF(spec, 0), T_MODULE)) || !SYMBOL_P(RARRAY_AREF(spec, 1))) return false;
+        guards->specs[i].name = SYM2ID(RARRAY_AREF(spec, 1));
+        guards->specs[i].public_call = RTEST(RARRAY_AREF(spec, 2));
         rb_obj_freeze(spec);
     }
+    return true;
+}
+
+static VALUE native_register_warn_tag(VALUE self, VALUE index, VALUE klass, VALUE methods, VALUE validator, VALUE constants)
+{
+    unsigned int kind = NUM2UINT(index);
+    if (kind >= WARN_TAG_COUNT || RTEST(warn_tags[kind].klass) || !RB_TYPE_P(klass, T_CLASS) ||
+        !rb_obj_is_proc(validator) || !short_register_methods(methods, &warn_tags[kind].guard)) return Qnil;
+    Check_Type(constants, T_ARRAY);
+    for (long i = 0; i < RARRAY_LEN(constants); i++) {
+        VALUE spec = RARRAY_AREF(constants, i);
+        Check_Type(spec, T_ARRAY);
+        if (RARRAY_LEN(spec) != 4 || (!RB_TYPE_P(RARRAY_AREF(spec, 0), T_CLASS) &&
+            !RB_TYPE_P(RARRAY_AREF(spec, 0), T_MODULE)) || !SYMBOL_P(RARRAY_AREF(spec, 1))) return Qnil;
+        rb_obj_freeze(spec);
+    }
+    warn_tags[kind].methods = rb_obj_freeze(methods);
+    warn_tags[kind].constants = rb_obj_freeze(constants);
+    warn_tags[kind].validator = validator;
+    warn_tags[kind].klass = klass;
+    return Qnil;
+}
+
+static VALUE native_register_short_variable_guards(VALUE self, VALUE methods, VALUE constants, VALUE validator,
+    VALUE scanner, VALUE compiler_methods, VALUE compiler_validator)
+{
+    if (!NIL_P(short_methods)) return Qnil;
+    Check_Type(constants, T_ARRAY);
+    Check_Type(scanner, T_CLASS);
+    if (!rb_obj_is_proc(validator)) rb_raise(rb_eTypeError, "expected guard validator Proc");
+    if (RARRAY_LEN(constants) > SHORT_CONSTANT_LIMIT || !short_register_methods(methods, &short_method_guards)) return Qnil;
     for (long i = 0; i < RARRAY_LEN(constants); i++) {
         VALUE spec = RARRAY_AREF(constants, i);
         Check_Type(spec, T_ARRAY);
@@ -1111,27 +1135,34 @@ static VALUE native_register_short_variable_guards(VALUE self, VALUE methods, VA
     short_constants = rb_obj_freeze(constants);
     short_validator = validator;
     short_scanner_class = scanner;
+#if defined(HAVE_RB_AUTOLOAD_P) && defined(HAVE_RB_GC_COUNT) && defined(HAVE_RB_METHOD_BASIC_DEFINITION_P)
+    if (!NIL_P(compiler_methods) && rb_obj_is_proc(compiler_validator) &&
+        short_register_methods(compiler_methods, &output_method_guards)) {
+        output_methods = rb_obj_freeze(compiler_methods);
+        output_validator = compiler_validator;
+    }
+#endif
     return Qnil;
 }
 
-static bool short_method_entries(uintptr_t *entries, bool capture)
+static bool short_method_entries(VALUE methods, const short_method_guards_t *guards, uintptr_t *entries, bool capture)
 {
-    for (long i = 0; i < RARRAY_LEN(short_methods); i++) {
-        VALUE spec = RARRAY_AREF(short_methods, i);
+    for (long i = 0; i < RARRAY_LEN(methods); i++) {
+        VALUE spec = RARRAY_AREF(methods, i);
         VALUE owner = RARRAY_AREF(spec, 0);
-        ID name = short_method_specs[i].name;
+        ID name = guards->specs[i].name;
         uintptr_t entry = (uintptr_t)short_method_entry(owner, name);
-        if (!entry || (short_method_specs[i].public_call && rb_method_boundp(owner, name, 3) != 1)) return false;
+        if (!entry || (guards->specs[i].public_call && rb_method_boundp(owner, name, 3) != 1)) return false;
         if (capture) entries[i] = entry;
         else if (entries[i] != entry) return false;
     }
     return true;
 }
 
-static bool short_methods_standard(size_t gc)
+static bool short_methods_standard(VALUE methods, VALUE validator, short_method_guards_t *guards, size_t gc)
 {
-    if (short_guards_valid && short_guard_gc == gc)
-        return short_method_entries(short_entries, false);
+    if (guards->valid && guards->gc == gc)
+        return short_method_entries(methods, guards, guards->entries, false);
 
     // Entries are opaque identity tokens, scoped to one GC epoch. Refresh
     // against the original Ruby methods before trusting a new set of tokens.
@@ -1139,13 +1170,15 @@ static bool short_methods_standard(size_t gc)
     uintptr_t entries[SHORT_METHOD_LIMIT];
     if (!liquid_method_basic_definition_p(native_unbound_class, rb_intern("bind_call")) ||
         !liquid_method_basic_definition_p(native_unbound_class, rb_intern("==")) ||
-        !short_method_entries(entries, true) ||
-        !RTEST(rb_proc_call_with_block(short_validator, 0, NULL, Qnil)) ||
+        !short_method_entries(methods, guards, entries, true) ||
+        !RTEST(rb_proc_call_with_block(validator, 0, NULL, Qnil)) ||
         gc != liquid_gc_count() || short_variable_tracing() ||
-        !short_method_entries(entries, false)) return false;
-    memcpy(short_entries, entries, (size_t)RARRAY_LEN(short_methods) * sizeof(*entries));
-    short_guard_gc = gc;
-    short_guards_valid = true;
+        !liquid_method_basic_definition_p(native_unbound_class, rb_intern("bind_call")) ||
+        !liquid_method_basic_definition_p(native_unbound_class, rb_intern("==")) ||
+        !short_method_entries(methods, guards, entries, false)) return false;
+    memcpy(guards->entries, entries, (size_t)RARRAY_LEN(methods) * sizeof(*entries));
+    guards->gc = gc;
+    guards->valid = true;
     return true;
 }
 
@@ -1164,9 +1197,10 @@ static bool short_constants_standard(void)
     return true;
 }
 
-static VALUE short_expression_cache(VALUE context)
+static VALUE short_expression_cache(VALUE context, bool allow_explicit_cache)
 {
     if (!RTEST(rb_ivar_get(context, short_document_id)) ||
+        parse_context_preserve_scanner(context) ||
         rb_ivar_get(context, id_disabled_native) != Qfalse || !RTEST(rb_ivar_get(mLiquidC, id_enabled_native)))
         return Qundef;
     const char *optout = getenv("LIQUID_C_NATIVE_PARSER");
@@ -1181,7 +1215,8 @@ static VALUE short_expression_cache(VALUE context)
     if (CLASS_OF(scanner) != short_scanner_class || OBJ_FROZEN(scanner) ||
         !liquid_method_basic_definition_p(short_scanner_class, rb_intern("is_a?"))) return Qundef;
     VALUE options = rb_ivar_get(context, id_options_native);
-    if (CLASS_OF(options) != rb_cHash || RTEST(rb_hash_lookup2(options, ID2SYM(short_cache_option), Qnil)))
+    if (CLASS_OF(options) != rb_cHash ||
+        (!allow_explicit_cache && RTEST(rb_hash_lookup2(options, ID2SYM(short_cache_option), Qnil))))
         return Qundef;
     VALUE cache = rb_ivar_get(context, id_cache_native);
     if (!RTEST(cache)) return Qnil;
@@ -1199,7 +1234,7 @@ static VALUE native_short_variable(VALUE markup, VALUE context, VALUE variable)
     if (!memchr(bytes, '.', length) && !memchr(bytes, '|', length)) return Qnil;
     if (short_variable_tracing() || CLASS_OF(context) != native_context_class ||
         CLASS_OF(variable) != cLiquidVariable || rb_enc_get_index(markup) != utf8_encoding_index) return Qnil;
-    VALUE cache = short_expression_cache(context);
+    VALUE cache = short_expression_cache(context, false);
     if (cache == Qundef) return Qnil;
 
     native_parser_t probe = {
@@ -1209,12 +1244,13 @@ static VALUE native_short_variable(VALUE markup, VALUE context, VALUE variable)
     if (!native_validate_variable(&probe, &name_end)) return Qnil;
 
     size_t gc = liquid_gc_count();
-    bool refresh = !short_guards_valid || short_guard_gc != gc;
-    if (!native_payload_methods_standard(N_SHORT_VARIABLE) || !short_methods_standard(gc) || !short_constants_standard() ||
+    bool refresh = !short_method_guards.valid || short_method_guards.gc != gc;
+    if (!native_payload_methods_standard(N_SHORT_VARIABLE) ||
+        !short_methods_standard(short_methods, short_validator, &short_method_guards, gc) || !short_constants_standard() ||
         gc != liquid_gc_count() || short_variable_tracing()) return Qnil;
     // Refresh can run Ruby. Read the cache and other inputs after it returns.
     if (refresh) {
-        cache = short_expression_cache(context);
+        cache = short_expression_cache(context, false);
         if (cache == Qundef || !native_payload_methods_standard(N_SHORT_VARIABLE)) return Qnil;
     }
     if (!NIL_P(cache) && !native_string_cache(cache)) return Qnil;
@@ -1238,6 +1274,424 @@ static VALUE native_short_variable(VALUE markup, VALUE context, VALUE variable)
     RB_GC_GUARD(result);
     return result;
 }
+
+static bool warn_tag_constants_standard(unsigned int kind)
+{
+    VALUE constants = warn_tags[kind].constants;
+    for (long i = 0; i < RARRAY_LEN(constants); i++) {
+        VALUE spec = RARRAY_AREF(constants, i);
+        VALUE owner = RARRAY_AREF(spec, 0);
+        ID name = SYM2ID(RARRAY_AREF(spec, 1));
+        VALUE presence = RARRAY_AREF(spec, 3);
+        if (presence == Qtrue) {
+            if (!native_constant_matches_at(owner, name, RARRAY_AREF(spec, 2), Qnil)) return false;
+        } else if (presence == Qnil ? rb_const_defined_from(owner, name) : rb_const_defined_at(owner, name)) return false;
+    }
+    return true;
+}
+
+static bool warn_tag_guard(unsigned int kind, size_t gc)
+{
+    short_method_guards_t *tag_guard = &warn_tags[kind].guard;
+    VALUE methods = warn_tags[kind].methods;
+    VALUE super = rb_class_get_superclass(warn_tags[kind].klass);
+    // The initialize methods use super. Check the actual chain, including
+    // MRI's internal classes for modules inserted between these owners.
+    if (kind == WARN_ASSIGN ? super != warn_base_tag :
+        super != warn_base_block || rb_class_get_superclass(super) != warn_base_tag) return false;
+    bool refresh = !short_method_guards.valid || short_method_guards.gc != gc;
+    if (!liquid_method_basic_definition_p(rb_cArray, rb_intern("all?")) ||
+        !short_methods_standard(methods, warn_tags[kind].validator, tag_guard, gc) ||
+        !liquid_method_basic_definition_p(rb_cArray, rb_intern("all?")) ||
+        !short_methods_standard(short_methods, short_validator, &short_method_guards, gc) ||
+        (refresh && !short_method_entries(methods, tag_guard, tag_guard->entries, false)) ||
+        !short_constants_standard() || !warn_tag_constants_standard(kind) ||
+        !native_payload_methods_standard(N_SHORT_VARIABLE)) return false;
+
+    ID to_f = rb_intern("to_f"), freeze = rb_intern("freeze");
+    if (!liquid_method_basic_definition_p(rb_cString, to_f) || rb_method_boundp(rb_cString, to_f, 3) != 1 ||
+        !liquid_method_basic_definition_p(rb_cInteger, freeze) || rb_method_boundp(rb_cInteger, freeze, 3) != 1 ||
+        !liquid_method_basic_definition_p(rb_cFloat, freeze) || rb_method_boundp(rb_cFloat, freeze, 3) != 1) return false;
+    if (kind == WARN_IF)
+        return liquid_method_basic_definition_p(rb_cArray, rb_intern("push")) &&
+            rb_method_boundp(rb_cArray, rb_intern("push"), 3) == 1 &&
+            liquid_method_basic_definition_p(native_condition_class, rb_intern("send")) &&
+            rb_method_boundp(native_condition_class, rb_intern("send"), 3) == 1;
+    if (kind == WARN_ASSIGN)
+        return native_empty_filter_args_public() &&
+            rb_get_alloc_func(cLiquidVariable) == rb_get_alloc_func(rb_cObject) &&
+            liquid_method_basic_definition_p(rb_cString, rb_intern("=~")) &&
+            liquid_method_basic_definition_p(CLASS_OF(rb_cRegexp), rb_intern("last_match")) &&
+            rb_method_boundp(CLASS_OF(rb_cRegexp), rb_intern("last_match"), 3) == 1;
+    return true;
+}
+
+static int warn_tag_option(VALUE key, VALUE value, VALUE opaque)
+{
+    if (!SYMBOL_P(key) || (key == ID2SYM(id_stats_native) && RTEST(value))) {
+        *(bool *)opaque = false;
+        return ST_STOP;
+    }
+    return ST_CONTINUE;
+}
+
+static VALUE warn_tag_cache(VALUE context)
+{
+    const char *optout = getenv("LIQUID_C_NATIVE_TAGS");
+    if (optout && !strcmp(optout, "false")) return Qundef;
+    if (rb_ivar_get(context, id_mode_native) != ID2SYM(short_modes[1])) return Qundef;
+    VALUE cache = short_expression_cache(context, true);
+    if (cache == Qundef) return Qundef;
+    // Keep callbacks and the public variable statistics on their usual path.
+    bool standard = true;
+    rb_hash_foreach(rb_ivar_get(context, id_options_native), warn_tag_option, (VALUE)&standard);
+    if (!standard) return Qundef;
+    return cache;
+}
+
+static VALUE warn_assign_target(native_parser_t *parser, VALUE *rhs)
+{
+    native_next(parser);
+    if (parser->token != N_ID || native_word(parser, "contains")) return Qundef;
+    size_t position = parser->end;
+    const char *bytes = RSTRING_PTR(parser->source);
+    if (bytes[position - 1] == '?') return Qundef;
+    while (position < parser->length && native_space((unsigned char)bytes[position])) position++;
+    if (position == parser->length || bytes[position++] != '=') return Qundef;
+    while (position < parser->length && native_space((unsigned char)bytes[position])) position++;
+    VALUE target = native_slice(parser, parser->start, parser->end);
+    *rhs = native_slice(parser, position, parser->length);
+    return target;
+}
+
+// Only construct the header here. Tag#parse still owns the body, depth,
+// whitespace and alternate branches, including all their Ruby dispatch.
+static VALUE warn_tag_header(VALUE klass, VALUE name, VALUE markup, VALUE context)
+{
+    unsigned int kind = 0;
+    while (kind < WARN_TAG_COUNT && klass != warn_tags[kind].klass) kind++;
+    if (kind == WARN_TAG_COUNT || NIL_P(short_methods) || short_variable_tracing() ||
+        CLASS_OF(context) != native_context_class || RSTRING_LEN(markup) > 256) return Qundef;
+    VALUE cache = warn_tag_cache(context);
+    if (cache == Qundef) return Qundef;
+    size_t gc = liquid_gc_count();
+    if (!warn_tag_guard(kind, gc) || warn_tag_cache(context) != cache ||
+        (!NIL_P(cache) && !native_string_cache(cache)) || gc != liquid_gc_count() || short_variable_tracing()) return Qundef;
+
+    native_parser_t parser = {
+        .source = rb_str_dup_frozen(markup), .cache = cache, .pending = Qnil,
+        .initial_gc_count = gc, .guarded = true, .compact_pending = true, .tag_header = true,
+        .operation = kind == WARN_ASSIGN ? N_SHORT_VARIABLE : kind == WARN_IF ? 1 : 2,
+    };
+    if (rb_enc_str_coderange(parser.source) == ENC_CODERANGE_BROKEN) return Qundef;
+    parser.length = (size_t)RSTRING_LEN(parser.source);
+    VALUE target = Qnil, rhs = Qnil;
+    if (kind == WARN_ASSIGN) {
+        target = warn_assign_target(&parser, &rhs);
+        if (target == Qundef) return Qundef;
+        parser.source = rb_str_dup_frozen(rhs);
+        parser.length = (size_t)RSTRING_LEN(rhs);
+        parser.position = 0;
+    }
+    if (native_gc_changed(&parser)) return Qundef;
+    VALUE header = native_variable_body((VALUE)&parser);
+    if (NIL_P(header) || native_gc_changed(&parser)) return Qundef;
+    VALUE payload = RARRAY_AREF(header, 0);
+    VALUE line = rb_ivar_get(context, id_ivar_line_number);
+    VALUE tag = native_object_alloc(klass);
+    if (tag == Qundef || native_gc_changed(&parser)) return Qundef;
+    rb_ivar_set(tag, warn_tag_name, name);
+    rb_ivar_set(tag, warn_tag_markup, markup);
+    rb_ivar_set(tag, id_parse_context_native, context);
+    rb_ivar_set(tag, id_ivar_line_number, line);
+    if (kind == WARN_ASSIGN) {
+        VALUE variable = variable_from_parse(rhs, context, line, payload, RARRAY_AREF(header, 1));
+        rb_ivar_set(tag, warn_tag_to, target);
+        rb_ivar_set(tag, warn_tag_from, variable);
+    } else {
+        rb_ivar_set(tag, warn_tag_blank, Qtrue);
+        if (kind == WARN_IF) rb_ivar_set(tag, warn_tag_blocks, rb_ary_new_from_args(1, payload));
+        else {
+            rb_ivar_set(tag, id_for_fields[5], RARRAY_AREF(payload, 5)); // @limit
+            rb_ivar_set(tag, id_for_fields[4], RARRAY_AREF(payload, 4)); // @from
+            for (size_t i = 0; i < 4; i++) rb_ivar_set(tag, id_for_fields[i], RARRAY_AREF(payload, i));
+        }
+    }
+#ifdef LIQUID_C_TEST_ALLOC_FAILURES
+    if (!NIL_P(warn_tag_test_callback)) {
+        VALUE callback = warn_tag_test_callback;
+        warn_tag_test_callback = Qnil;
+        rb_proc_call_with_block(callback, 0, NULL, Qnil);
+        RB_GC_GUARD(callback);
+        return Qundef;
+    }
+#endif
+    if (native_gc_changed(&parser) || short_variable_tracing()) return Qundef;
+
+    // Publish at most one new key, with the original cache and expression object.
+    if (!NIL_P(parser.pending)) rb_hash_aset(cache, parser.pending, parser.pending_value);
+#ifdef LIQUID_C_TEST_ALLOC_FAILURES
+    warn_tag_counts[kind]++;
+#endif
+    if (kind == WARN_IF) {
+        VALUE body = rb_funcall(tag, warn_tag_new_body, 0);
+        rb_funcallv_public(payload, warn_tag_attach, 1, &body);
+    } else if (kind == WARN_FOR) {
+        rb_ivar_set(tag, warn_tag_for_block, rb_funcall(tag, warn_tag_new_body, 0));
+        rb_ivar_set(tag, warn_tag_else_block, Qnil);
+    }
+    RB_GC_GUARD(header);
+    RB_GC_GUARD(parser.source);
+    return tag;
+}
+
+static int native_output_option(VALUE key, VALUE value, VALUE opaque)
+{
+    bool *standard = (bool *)opaque;
+    if (!SYMBOL_P(key) || (!NIL_P(value) &&
+        (key == ID2SYM(id_stats_native) || key == ID2SYM(output_stats_callbacks) ||
+         key == ID2SYM(short_cache_option)))) {
+        *standard = false;
+        return ST_STOP;
+    }
+    return ST_CONTINUE;
+}
+
+static bool native_output_primitives_standard(void)
+{
+    return liquid_method_basic_definition_p(rb_cRegexp, rb_intern("match?")) &&
+        rb_method_boundp(rb_cRegexp, rb_intern("match?"), 3) == 1 &&
+        liquid_method_basic_definition_p(rb_cArray, rb_intern("size")) &&
+        rb_method_boundp(rb_cArray, rb_intern("size"), 3) == 1 &&
+        liquid_method_basic_definition_p(rb_cInteger, rb_intern("[]")) &&
+        rb_method_boundp(rb_cInteger, rb_intern("[]"), 3) == 1 &&
+        liquid_method_basic_definition_p(rb_cInteger, rb_intern("<=")) &&
+        rb_method_boundp(rb_cInteger, rb_intern("<="), 3) == 1 &&
+        liquid_method_basic_definition_p(rb_cString, rb_intern("respond_to?"));
+}
+
+static bool native_output_guard(variable_parse_args_t *args, size_t gc)
+{
+    variable_compile_guard_t *guard = args->guard;
+    if (guard->valid && guard->gc_count == gc) return true;
+    guard->valid = false;
+    if (CLASS_OF(args->parse_context) != native_context_class) return false;
+    bool refresh_short = !short_method_guards.valid || short_method_guards.gc != gc;
+    if (!liquid_method_basic_definition_p(rb_cArray, rb_intern("all?")) ||
+        !short_methods_standard(output_methods, output_validator, &output_method_guards, gc) ||
+        !liquid_method_basic_definition_p(rb_cArray, rb_intern("all?")) ||
+        !short_methods_standard(short_methods, short_validator, &short_method_guards, gc) ||
+        (refresh_short && !short_method_entries(output_methods, &output_method_guards, output_method_guards.entries, false)) ||
+        !native_payload_methods_standard(N_SHORT_VARIABLE) || !native_output_primitives_standard() || !short_constants_standard() ||
+        rb_get_alloc_func(cLiquidVariable) != rb_get_alloc_func(rb_cObject) ||
+        gc != liquid_gc_count() || short_variable_tracing()) return false;
+    VALUE options = rb_ivar_get(args->parse_context, id_options_native);
+    if (CLASS_OF(options) != rb_cHash) return false;
+    bool standard = true;
+    rb_hash_foreach(options, native_output_option, (VALUE)&standard);
+    if (!standard) return false;
+    VALUE cache = short_expression_cache(args->parse_context, false);
+    if (cache == Qundef || (!NIL_P(cache) && !native_string_cache(cache))) return false;
+    guard->cache = cache;
+    guard->gc_count = gc;
+    guard->valid = true;
+    return true;
+}
+
+static void native_restore_output(vm_assembler_t *code, const vm_assembler_t *saved, size_t instruction_size, size_t unique_index)
+{
+    size_t count = c_buffer_size(&code->constants) / sizeof(VALUE);
+    for (size_t i = unique_index + 1; i < count; i++) {
+        st_data_t key = ((VALUE *)code->constants.data)[i];
+        st_delete(code->constants_table, &key, NULL);
+    }
+    code->instructions.data_end = code->instructions.data + instruction_size;
+    if (code->constants.data)
+        code->constants.data_end = code->constants.data + unique_index * sizeof(VALUE);
+    code->stack_size = saved->stack_size;
+    code->max_stack_size = saved->max_stack_size;
+    code->protected_stack_size = saved->protected_stack_size;
+}
+
+#ifdef LIQUID_C_TEST_ALLOC_FAILURES
+static size_t native_compiled_outputs;
+
+static VALUE native_compiled_output_count(VALUE self)
+{
+    return SIZET2NUM(native_compiled_outputs);
+}
+#endif
+
+// Keep the lexed spans for the common one-dot expression and its short
+// filter chain. The general frontend handles longer or different shapes.
+typedef struct { size_t start, end; } native_span_t;
+typedef struct {
+    native_span_t head, lookup;
+    struct { native_span_t name, argument; } filters[4];
+    size_t count;
+    bool command;
+} native_short_output_t;
+
+static bool native_short_output(native_parser_t parser, native_short_output_t *output)
+{
+    native_next(&parser);
+    if (parser.token != N_ID || native_word(&parser, "contains")) return false;
+    output->head = (native_span_t){ parser.start, parser.end };
+    native_next(&parser);
+    if (parser.token != '.') return false;
+    native_next(&parser);
+    if (parser.token != N_ID) return false;
+    output->lookup = (native_span_t){ parser.start, parser.end };
+    output->command = native_word(&parser, "size") || native_word(&parser, "first") || native_word(&parser, "last");
+    native_next(&parser);
+    while (parser.token == '|' && output->count < 4) {
+        size_t index = output->count++;
+        native_next(&parser);
+        if (parser.token != N_ID || native_word(&parser, "contains")) return false;
+        output->filters[index].name = (native_span_t){ parser.start, parser.end };
+        native_next(&parser);
+        if (parser.token == ':') {
+            native_next(&parser);
+            if (parser.token != N_STRING) return false;
+            output->filters[index].argument = (native_span_t){ parser.start + 1, parser.end - 1 };
+            native_next(&parser);
+        } else if (!native_empty_filter_args_public()) return false;
+    }
+    return parser.token == N_END;
+}
+
+static VALUE native_emit_short_output(native_parser_t *parser, const native_short_output_t *output)
+{
+    vm_assembler_t *code = parser->code;
+    VALUE cache_key = Qnil;
+    VALUE value = Qundef;
+    if (!NIL_P(parser->cache)) {
+        cache_key = native_key(parser, output->head.start, output->lookup.end);
+        if (native_gc_changed(parser)) return Qnil;
+        value = rb_hash_lookup2(parser->cache, cache_key, Qundef);
+    }
+    if (value == Qundef) {
+        VALUE name = native_slice(parser, output->head.start, output->head.end);
+        VALUE key = native_slice(parser, output->lookup.start, output->lookup.end);
+        VALUE lookups = rb_ary_new_from_args(1, key);
+        value = rb_obj_alloc(cLiquidVariableLookup);
+        rb_ivar_set(value, id_name, name);
+        rb_ivar_set(value, id_lookups, lookups);
+        rb_ivar_set(value, id_commands, INT2FIX(output->command));
+        value = native_cached(parser, output->head.start, output->lookup.end, value, cache_key);
+        if (value == Qundef) return Qnil;
+        vm_assembler_add_find_static_variable(code, name);
+        if (output->command) vm_assembler_add_lookup_command(code, key);
+        else vm_assembler_add_lookup_const_key(code, key);
+    } else if (!native_compile_cached(code, value, parser->initial_gc_count)) {
+        return Qnil;
+    }
+    VALUE filters = rb_ary_new_capa((long)output->count);
+    for (size_t i = 0; i < output->count; i++) {
+        native_span_t name = output->filters[i].name;
+        native_span_t argument = output->filters[i].argument;
+        VALUE filter = native_slice(parser, name.start, name.end);
+        VALUE args;
+        if (argument.start) {
+            VALUE arg = native_slice(parser, argument.start, argument.end);
+            if (!native_compile_cached(code, arg, parser->initial_gc_count)) return Qnil;
+            args = rb_ary_new_from_args(1, arg);
+        } else {
+            args = rb_ary_new();
+        }
+        vm_assembler_add_filter(code, rb_str_intern(filter), argument.start ? 1 : 0);
+        rb_ary_push(filters, rb_ary_new_from_args(2, filter, args));
+    }
+    return variable_from_parse(parser->markup, parser->context, parser->line, value, filters);
+}
+
+typedef struct {
+    native_parser_t *parser;
+    const native_parser_t *name_end;
+    const native_short_output_t *short_output;
+    VALUE line;
+    size_t index;
+} native_output_t;
+
+static VALUE native_emit_output(VALUE opaque)
+{
+    native_output_t *output = (void *)opaque;
+    native_parser_t *parser = output->parser;
+    vm_assembler_t *code = parser->code;
+    vm_assembler_add_unique_variable(code, output->line, Qnil);
+    code->protected_stack_size = code->stack_size;
+    VALUE variable = output->short_output ? native_emit_short_output(parser, output->short_output) :
+        native_variable_body_probed((VALUE)parser, output->name_end);
+    if (NIL_P(variable)) return Qfalse;
+    assert(code->stack_size == code->protected_stack_size + 1);
+    vm_assembler_add_pop_write(code);
+    vm_assembler_allocation_checkpoint();
+    if (native_gc_changed(parser) || short_variable_tracing()) return Qfalse;
+
+    ((VALUE *)code->constants.data)[output->index] = variable;
+    // The single frozen String key is published only after guarded work.
+    if (!NIL_P(parser->pending)) rb_hash_aset(parser->cache, parser->pending, parser->pending_value);
+    RB_GC_GUARD(variable);
+    return Qtrue;
+}
+
+bool native_compile_variable(variable_parse_args_t *args, VALUE line_number)
+{
+    if (NIL_P(output_methods) || !args->guard || short_variable_tracing()) return false;
+#ifdef LIQUID_C_TEST_ALLOC_FAILURES
+    if (!NIL_P(native_parser_test_callback)) return false;
+#endif
+    size_t length = (size_t)(args->markup_end - args->markup);
+    if (length > 256) return false;
+    VALUE source = args->source;
+    size_t offset = (size_t)((uintptr_t)args->markup - (uintptr_t)RSTRING_PTR(source));
+    if (offset > (size_t)RSTRING_LEN(source) || length > (size_t)RSTRING_LEN(source) - offset) return false;
+    int coderange = ENC_CODERANGE_UNKNOWN;
+    rb_str_coderange_scan_restartable(args->markup, args->markup_end, utf8_encoding, &coderange);
+    if (coderange == ENC_CODERANGE_BROKEN || coderange == ENC_CODERANGE_UNKNOWN) return false;
+
+    vm_assembler_t *code = args->code;
+    size_t gc = liquid_gc_count();
+    native_parser_t parser = {
+        .source = source, .pending = Qnil, .operation = N_SHORT_VARIABLE, .position = offset,
+        .length = offset + length, .code = code, .guarded = true, .compact_pending = true, .initial_gc_count = gc,
+    };
+    native_parser_t probe = parser, name_end;
+    native_short_output_t short_output = {0};
+    bool quick = !liquid_stack_check() && native_short_output(parser, &short_output);
+    if ((!quick && !native_validate_variable(&probe, &name_end)) || !native_output_guard(args, gc)) return false;
+    parser.cache = args->guard->cache;
+    parser.context = args->parse_context;
+    parser.line = rb_ivar_get(parser.context, id_ivar_line_number);
+    parser.markup = native_slice(&parser, offset, offset + length);
+    if (native_gc_changed(&parser) || short_variable_tracing()) return false;
+
+    // Reserve the rescue node's private slot first. The eager Variable is only
+    // published there after its AST and bytecode have both been constructed.
+    vm_assembler_t saved = *code;
+    size_t instruction_size = c_buffer_size(&code->instructions);
+    size_t index = c_buffer_size(&code->constants) / sizeof(VALUE);
+    native_output_t output = { &parser, &name_end, quick ? &short_output : NULL, line_number, index };
+    int state = 0;
+    VALUE emitted = rb_protect(native_emit_output, (VALUE)&output, &state);
+    if (state || !RTEST(emitted)) {
+        native_restore_output(code, &saved, instruction_size, index);
+        args->guard->valid = false;
+        if (state) rb_jump_tag(state);
+        return false;
+    }
+
+#ifdef LIQUID_C_TEST_ALLOC_FAILURES
+    native_compiled_outputs++;
+#endif
+    if (native_gc_changed(&parser)) args->guard->valid = false;
+    RB_GC_GUARD(parser.pending);
+    RB_GC_GUARD(parser.pending_value);
+    RB_GC_GUARD(source);
+    return true;
+}
+#else
+bool native_compile_variable(variable_parse_args_t *args, VALUE line_number) { return false; }
 #endif
 
 static VALUE native_parser_tracing(VALUE self)
@@ -1285,7 +1739,7 @@ static VALUE native_case_expression(int argc, VALUE *argv, VALUE self)
     if (argc == 1 && !rb_keyword_given_p() && rb_obj_class(self) == native_case_class) {
         VALUE context = rb_ivar_get(self, rb_intern("@parse_context"));
         VALUE cache = rb_ivar_get(context, id_cache_native);
-        if (RTEST(native_case_candidate(Qnil, argv[0], cache))) {
+        if (!parse_context_preserve_scanner(context) && RTEST(native_case_candidate(Qnil, argv[0], cache))) {
             VALUE helpers = rb_const_get(mLiquidC, rb_intern("NativeTags"));
             VALUE result = rb_funcall(helpers, rb_intern("try_case_expression"), 2, self, argv[0]);
             if (!NIL_P(result)) return RARRAY_AREF(result, 0);
@@ -1313,7 +1767,7 @@ static VALUE native_install_case_parser(VALUE self)
 
 static VALUE native_variable_frontend(VALUE self, VALUE markup, VALUE context, VALUE variable)
 {
-    if (!native_variable_ready) return Qnil;
+    if (!native_variable_ready || parse_context_preserve_scanner(context)) return Qnil;
 #ifdef LIQUID_HAVE_SHORT_VARIABLE_GUARDS
     VALUE result = native_short_variable(markup, context, variable);
     if (!NIL_P(result)) return result;
@@ -1336,6 +1790,14 @@ static VALUE native_enable_variable_frontend(VALUE self)
 }
 
 bool native_compiler_guard(variable_parse_args_t *args) { return false; }
+VALUE native_warn_tag_header(VALUE klass, VALUE name, VALUE markup, VALUE context)
+{
+#if defined(LIQUID_HAVE_SHORT_VARIABLE_GUARDS) && defined(HAVE_RB_AUTOLOAD_P) && defined(HAVE_RB_GC_COUNT) && defined(HAVE_RB_METHOD_BASIC_DEFINITION_P)
+    return warn_tag_header(klass, name, markup, context);
+#else
+    return Qundef;
+#endif
+}
 bool native_include_class_p(VALUE klass) { return false; }
 VALUE native_parse_include(variable_parse_args_t *args, VALUE klass, VALUE name, VALUE markup) { return Qundef; }
 VALUE native_parse_capture(variable_parse_args_t *args, VALUE klass, VALUE name, VALUE markup) { return Qundef; }
@@ -1351,35 +1813,81 @@ int native_control_kind(VALUE klass) { return 0; }
 VALUE native_control_else(variable_parse_args_t *args) { return Qnil; }
 void native_control_finish(variable_parse_args_t *args, VALUE tag, int kind) {}
 bool native_control_condition(VALUE node) { return false; }
-bool native_compile_variable(variable_parse_args_t *args, VALUE line_number) { return false; }
 bool variable_render_methods_standard(void) { return liquid_vm_render_methods_standard(); }
 bool variable_render_traced(void) { return true; }
+bool variable_render_hooks_traced(void)
+{
+#ifdef LIQUID_HAVE_SHORT_VARIABLE_GUARDS
+    return (short_event_flags && *short_event_flags) || (short_local_events && *short_local_events);
+#else
+    return false;
+#endif
+}
 bool variable_output_method_standard(void) { return false; }
 
 void liquid_define_native_parser(void)
 {
 #ifdef HAVE_DLSYM
     native_hash_compare_by_id = (VALUE (*)(VALUE))dlsym(RTLD_DEFAULT, "rb_hash_compare_by_id_p");
+    native_public_const_defined = (int (*)(VALUE, ID))dlsym(RTLD_DEFAULT, "rb_public_const_defined_from");
 #endif
+    native_const_class = native_capture_constant(mLiquid, "Const");
+    rb_global_variable(&native_const_class);
+    native_empty_array = rb_intern("EMPTY_ARRAY");
+    native_string_match = rb_intern("===");
 #ifdef LIQUID_HAVE_SHORT_VARIABLE_GUARDS
     short_method_entry = (const struct rb_method_entry_struct *(*)(VALUE, ID))dlsym(RTLD_DEFAULT, "rb_method_entry");
     short_event_flags = dlsym(RTLD_DEFAULT, "ruby_vm_event_flags");
     short_local_events = dlsym(RTLD_DEFAULT, "ruby_vm_event_local_num");
-    short_methods = Qnil;
+    short_methods = output_methods = Qnil;
     if (short_method_entry && short_event_flags && short_local_events && native_hash_compare_by_id) {
-        VALUE *short_roots[] = { &short_methods, &short_constants, &short_validator, &short_scanner_class };
+        VALUE *short_roots[] = {
+            &short_methods, &short_constants, &short_validator, &short_scanner_class, &output_methods, &output_validator,
+        };
         for (size_t i = 0; i < sizeof(short_roots) / sizeof(short_roots[0]); i++) {
             *short_roots[i] = Qnil;
             rb_global_variable(short_roots[i]);
         }
         short_document_id = rb_intern("document_body");
         short_cache_option = rb_intern("expression_cache");
+        output_stats_callbacks = rb_intern("stats_callbacks");
         short_accepted = rb_intern("accepted");
         short_modes[0] = rb_intern("lax");
         short_modes[1] = rb_intern("warn");
         short_modes[2] = rb_intern("strict");
         rb_define_private_method(rb_singleton_class(mLiquidC), "native_register_short_variable_guards",
-            native_register_short_variable_guards, 4);
+            native_register_short_variable_guards, 6);
+#if defined(HAVE_RB_AUTOLOAD_P) && defined(HAVE_RB_GC_COUNT) && defined(HAVE_RB_METHOD_BASIC_DEFINITION_P)
+        for (size_t i = 0; i < WARN_TAG_COUNT; i++) {
+            rb_global_variable(&warn_tags[i].klass);
+            rb_global_variable(&warn_tags[i].methods);
+            rb_global_variable(&warn_tags[i].validator);
+            rb_global_variable(&warn_tags[i].constants);
+        }
+        warn_tag_name = rb_intern("@tag_name");
+        warn_tag_markup = rb_intern("@markup");
+        warn_tag_blank = rb_intern("@blank");
+        warn_tag_blocks = rb_intern("@blocks");
+        warn_tag_to = rb_intern("@to");
+        warn_tag_from = rb_intern("@from");
+        warn_tag_for_block = rb_intern("@for_block");
+        warn_tag_else_block = rb_intern("@else_block");
+        warn_tag_new_body = rb_intern("new_body");
+        warn_tag_attach = rb_intern("attach");
+        warn_base_tag = native_capture_constant(mLiquid, "Tag");
+        warn_base_block = native_capture_constant(mLiquid, "Block");
+        rb_global_variable(&warn_base_tag);
+        rb_global_variable(&warn_base_block);
+        rb_define_private_method(rb_singleton_class(mLiquidC), "native_register_warn_tag", native_register_warn_tag, 5);
+#ifdef LIQUID_C_TEST_ALLOC_FAILURES
+        rb_define_private_method(rb_singleton_class(mLiquidC), "native_warn_tag_counts", native_warn_tag_counts, 0);
+        rb_global_variable(&warn_tag_test_callback);
+        rb_define_private_method(rb_singleton_class(mLiquidC), "native_warn_tag_test_callback=", native_set_warn_tag_test_callback, 1);
+#endif
+#endif
+#ifdef LIQUID_C_TEST_ALLOC_FAILURES
+        rb_define_private_method(rb_singleton_class(mLiquidC), "native_compiled_output_count", native_compiled_output_count, 0);
+#endif
     }
 #endif
 #ifdef LIQUID_C_TEST_ALLOC_FAILURES

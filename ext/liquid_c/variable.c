@@ -94,9 +94,9 @@ VALUE variable_from_parse(VALUE markup, VALUE context, VALUE line, VALUE name, V
 {
     VALUE variable = variable_allocator(cLiquidVariable);
     rb_ivar_set(variable, id_markup, markup);
+    rb_ivar_set(variable, id_name, name);
     rb_ivar_set(variable, id_context, context);
     rb_ivar_set(variable, id_line, line);
-    rb_ivar_set(variable, id_name, name);
     rb_ivar_set(variable, id_filters, filters);
     RB_GC_GUARD(variable);
     return variable;
@@ -146,8 +146,8 @@ void internal_variable_compile(variable_parse_args_t *parse_args, VALUE line_num
 {
     vm_assembler_t *code = parse_args->code;
     if (native_compile_variable(parse_args, line_number)) return;
-    VALUE markup = rb_enc_str_new(parse_args->markup, parse_args->markup_end - parse_args->markup, utf8_encoding);
     if (parse_args->guard) parse_args->guard->valid = false;
+    VALUE markup = rb_enc_str_new(parse_args->markup, parse_args->markup_end - parse_args->markup, utf8_encoding);
     VALUE variable_class = rb_const_get(mLiquid, rb_intern("Variable"));
     if (variable_class != cLiquidVariable) {
         VALUE variable = rb_funcall(variable_class, rb_intern("new"), 2, markup, parse_args->parse_context);

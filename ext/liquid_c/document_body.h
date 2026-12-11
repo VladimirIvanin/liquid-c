@@ -2,7 +2,7 @@
 #define LIQUID_DOCUMENT_BODY_H
 
 #include "c_buffer.h"
-#include "vm_assembler.h"
+#include "vm_assembler_pool.h"
 
 typedef struct block_body_header {
     uint32_t instructions_offset;
@@ -24,6 +24,8 @@ typedef struct {
 typedef struct document_body {
     VALUE self;
     VALUE constants;
+    VALUE assembler_pool;
+    VALUE object_rendered_variables;
     long frontend_cache_size;
     c_buffer_t buffer;
     c_buffer_t invalid_serials;
@@ -38,6 +40,7 @@ typedef struct document_body_entry {
 
 void liquid_define_document_body(void);
 VALUE document_body_new_instance(void);
+vm_assembler_pool_t *document_body_take_assembler_pool(VALUE self);
 bool document_body_cache_stable(VALUE self, long size);
 document_body_entry_t document_body_write_block_body(VALUE self, bool blank, uint32_t render_score, vm_assembler_t *code);
 void document_body_checkpoint(VALUE self, size_t *buffer_size, long *constants_len, size_t *serial);

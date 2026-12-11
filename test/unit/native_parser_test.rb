@@ -65,18 +65,28 @@ class NativeParserTest < Minitest::Test
     assert_parser_child(<<~'RUBY')
       require "liquid/c"
       source = "{{ item.title | default: 'untitled' | escape }}"
-      render = ->(stats = {}) {
+      assigns = { "item" => { "title" => "<entry>" } }
+      parse = ->(stats) {
         Liquid::Template.parse(source, error_mode: :warn, line_numbers: true, native_parser_stats: stats)
-          .render!("item" => { "title" => "<entry>" })
       }
+      render = ->(stats) { parse.call(stats).render!(assigns) }
+      # GC can invalidate the guarded parse before it commits.
+      without_gc = ->(&block) do
+        was_disabled = GC.disable
+        block.call
+      ensure
+        GC.enable unless was_disabled
+      end
+
       stats = {}
-      abort "short output did not use C" unless render.call(stats) == "&lt;entry&gt;" && stats[:accepted] == 1
-      mixed = "{{ item['title'] | escape }}/{{ item.score | plus: 1 }}/" + source +
+      template = without_gc.call { parse.call(stats) }
+      abort "short output did not use C" unless template.render!(assigns) == "&lt;entry&gt;" && stats[:accepted] == 1
+      mixed = "{{ item[title_key] | escape }}/{{ item.score | plus: -1 }}/" + source +
         "/{{ item.title | append: item.suffix | escape }}"
       stats.clear
-      template = Liquid::Template.parse(mixed, error_mode: :warn, native_parser_stats: stats)
-      abort "mixed output changed" unless template.render!("item" => { "title" => "<entry>", "score" => 2, "suffix" => "!" }) ==
-        "&lt;entry&gt;/3/&lt;entry&gt;/&lt;entry&gt;!"
+      template = without_gc.call { Liquid::Template.parse(mixed, error_mode: :warn, native_parser_stats: stats) }
+      assigns = { "title_key" => "title", "item" => { "title" => "<entry>", "score" => 2, "suffix" => "!" } }
+      abort "mixed output changed" unless template.render!(assigns) == "&lt;entry&gt;/1/&lt;entry&gt;/&lt;entry&gt;!"
       abort "mixed output did not fall back selectively" unless stats == { guard_cost: 2, accepted: 2 }
 
       original = Liquid::Parser.instance_method(:expression)
@@ -90,7 +100,22 @@ class NativeParserTest < Minitest::Test
       Liquid::Parser.define_method(:expression, original)
       GC.verify_compaction_references(toward: :empty)
       stats.clear
-      abort "short output did not recover after GC" unless render.call(stats) == "&lt;entry&gt;" && stats[:accepted] == 1
+      template = without_gc.call { parse.call(stats) }
+      abort "short output did not recover after GC" unless
+        template.render!(assigns) == "&lt;entry&gt;" && stats[:accepted] == 1
+
+      stats.clear
+      gc_count = GC.count
+      stress = GC.stress
+      begin
+        GC.stress = true
+        template = parse.call(stats)
+      ensure
+        GC.stress = stress
+      end
+      abort "GC did not run during parse" unless GC.count > gc_count
+      abort "short output did not fall back during GC" unless
+        template.render!(assigns) == "&lt;entry&gt;" && !stats.key?(:accepted)
 
       lexer = Object.new
       def lexer.tokenize(scanner)
@@ -124,6 +149,48 @@ class NativeParserTest < Minitest::Test
     RUBY
   end
 
+  def test_short_output_frontend_preserves_quoted_lookup_and_integer_arguments
+    skip("requires MRI short output guards") unless Liquid::C.respond_to?(:native_register_short_variable_guards, true)
+
+    assert_parser_child(<<~'RUBY')
+      require "liquid/c"
+
+      source = "{{ entry [ 'first' ] | plus: 1 }}:{{ entry['first'] | plus: 1 }}"
+      options = { error_mode: :warn, line_numbers: true }
+      assigns = { "entry" => { "first" => 2 } }
+      stats = {}
+      was_disabled = GC.disable
+      begin
+        native = Liquid::Template.parse(source, **options, native_parser_stats: stats)
+        ruby = Liquid::Template.parse(source, **options, disable_liquid_c_nodes: true)
+      ensure
+        GC.enable unless was_disabled
+      end
+      abort "short parser did not accept both outputs" unless stats == { accepted: 2 }
+      abort "output or warnings changed" unless native.render!(assigns) == ruby.render!(assigns) &&
+        native.render!(assigns) == "3:3" && native.warnings == ruby.warnings
+      left, right = native.root.nodelist.grep(Liquid::Variable)
+      cache = left.parse_context.instance_variable_get(:@expression_cache)
+      abort "cache keys or identities changed" unless cache.keys == ["entry['first']", "1"] &&
+        left.name.equal?(right.name) && left.name.equal?(cache.fetch("entry['first']"))
+
+      original = Integer.instance_method(:freeze)
+      calls = []
+      Integer.define_method(:freeze) do
+        calls << self
+        original.bind_call(self)
+      end
+      stats.clear
+      hooked = Liquid::Template.parse(source, **options, native_parser_stats: stats)
+      abort "integer freeze hook was skipped: #{[calls, stats].inspect}" unless calls == [1] &&
+        hooked.render!(assigns) == "3:3"
+
+      Liquid::Expression.singleton_class.const_set(:INTEGER_REGEX, /\Aunsupported\z/)
+      shadowed = Liquid::Template.parse(source, **options)
+      abort "lexical integer regex was bypassed" unless shadowed.render!(assigns) == "3.0:3.0"
+    RUBY
+  end
+
   def test_short_output_frontend_respects_regexp_match
     skip("requires MRI short output guards") unless Liquid::C.respond_to?(:native_register_short_variable_guards, true)
 
@@ -153,6 +220,350 @@ class NativeParserTest < Minitest::Test
       Regexp.send(:private, :match)
       stats.clear
       abort "private match did not fall back" unless render.call(stats) == "untitled" && !stats[:accepted]
+    RUBY
+  end
+
+  def test_direct_output_bytecode_preserves_cache_and_eager_nodes
+    skip("requires checked MRI output compiler") unless Liquid::C.respond_to?(:native_compiled_output_count, true)
+
+    assert_parser_child(<<~'RUBY')
+      require "liquid/c"
+      source = "{{ entry.title | upcase }}:{{ item.title | append: item.suffix }}:{{ item.title | append: '!' }}"
+      assigns = { "entry" => { "title" => "a" }, "item" => { "title" => "b", "suffix" => "." } }
+      before = Liquid::C.send(:native_compiled_output_count)
+      was_disabled = GC.disable
+      begin
+        template = Liquid::Template.parse(source, error_mode: :warn, line_numbers: true)
+      ensure
+        GC.enable unless was_disabled
+      end
+      abort "expected two direct outputs around a rollback" unless Liquid::C.send(:native_compiled_output_count) == before + 2
+      GC.verify_compaction_references(toward: :empty)
+      abort "incorrect emitted bytecode" unless template.render!(assigns) == "A:b.:b!"
+      first, second, third = template.root.nodelist.grep(Liquid::Variable)
+      abort "eager AST metadata changed" unless first.instance_of?(Liquid::Variable) &&
+        first.raw == " entry.title | upcase " && first.line_number == 1 && first.filters == [["upcase", []]]
+      abort "repeated lookup lost its identity" unless second.name.equal?(third.name)
+      cache = first.parse_context.instance_variable_get(:@expression_cache)
+      abort "cache contents or insertion order changed" unless cache.keys == ["entry.title", "item.title", "item.suffix"] &&
+        cache.values.zip([first.name, second.name, second.filters.first[1].first]).all? { |a, b| a.equal?(b) }
+
+      first.name = "edited"
+      first.filters.clear
+      first.define_singleton_method(:render) do |context|
+        "#{super(context)}?"
+      end
+      abort "AST edit or late render hook skipped" unless template.render!(assigns) == "edited?:b.:b!"
+
+      before = Liquid::C.send(:native_compiled_output_count)
+      was_disabled = GC.disable
+      begin
+        custom = Liquid::Template.parse("{{ entry.title | stage2_suffix: '!' }}", error_mode: :warn)
+      ensure
+        GC.enable unless was_disabled
+      end
+      late_filter = Module.new do
+        def stage2_suffix(input, suffix)
+          "#{input}#{suffix}"
+        end
+      end
+      abort "custom filter did not compile directly" unless Liquid::C.send(:native_compiled_output_count) == before + 1
+      abort "post-parse custom filter was skipped" unless custom.render!(assigns, filters: [late_filter]) == "a!"
+
+      before = Liquid::C.send(:native_compiled_output_count)
+      stress = GC.stress
+      begin
+        GC.stress = true
+        template = Liquid::Template.parse("{{ entry.title | upcase }}", error_mode: :warn)
+      ensure
+        GC.stress = stress
+      end
+      abort "GC did not force the fallback" unless Liquid::C.send(:native_compiled_output_count) == before
+      abort "incorrect fallback after GC" unless template.render!(assigns) == "A"
+    RUBY
+  end
+
+  def test_restoring_render_hook_preserves_materialized_mutations
+    assert_parser_child(<<~'RUBY')
+      require "liquid/c"
+
+      original = Liquid::Variable.instance_method(:render)
+      [["value", { expression_cache: false }], ["item.title | escape", {}]].each do |markup, options|
+        before = Liquid::C.send(:native_compiled_output_count) if Liquid::C.respond_to?(:native_compiled_output_count, true)
+        was_disabled = GC.disable
+        begin
+          template = Liquid::Template.parse("{{ #{markup} }}", error_mode: :warn, line_numbers: true, **options)
+        ensure
+          GC.enable unless was_disabled
+        end
+        abort "expected a compiled body" unless template.root.body.is_a?(Liquid::C::BlockBody)
+        copy = template.root.body.dup
+        if before
+          expected = options.empty? ? 1 : 0
+          abort "expected #{expected} direct outputs" unless Liquid::C.send(:native_compiled_output_count) == before + expected
+        end
+
+        Liquid::Variable.define_method(:render) do |context|
+          @filters << ["append", ["!"]]
+          GC.start
+          GC.compact if GC.respond_to?(:compact)
+          Liquid::Variable.define_method(:render, original)
+          original.bind_call(self, context)
+        end
+        actual = %w[a b c].map do |value|
+          template.render!("value" => value, "item" => { "title" => value })
+        end
+        abort "#{markup}: #{actual.inspect}" unless actual == %w[a! b! c!]
+        GC.compact if GC.respond_to?(:compact)
+        context = Liquid::Context.new("value" => "d", "item" => { "title" => "d" })
+        abort "copied body used stale bytecode after the hook" unless copy.render(context) == "d!"
+      end
+    RUBY
+  end
+
+  def test_warn_for_attributes_use_string_case_equality
+    assert_parser_child(<<~RUBY)
+      require "liquid/c"
+
+      calls = []
+      original = String.instance_method(:===)
+      String.define_method(:===) do |attribute|
+        calls << [self, attribute] if self == "limit" || self == "offset"
+        self == "limit" && attribute == "limit" ? false : original.bind_call(self, attribute)
+      end
+      GC.disable
+      template = Liquid::Template.parse("{% for x in xs limit: 1 %}x{% endfor %}", error_mode: :warn)
+      GC.enable
+      abort calls.inspect unless calls == [["offset", "limit"], ["limit", "limit"]]
+      abort "ignored String#===" unless template.render!("xs" => [1, 2]) == "xx"
+    RUBY
+  end
+
+  def test_tracepoint_render_hook_preserves_mutation_after_restoring_the_method
+    unless Liquid::C.respond_to?(:native_register_short_variable_guards, true)
+      skip("requires MRI render tracing metadata")
+    end
+
+    assert_parser_child(<<~'RUBY')
+      require "liquid/c"
+
+      original = Liquid::Variable.instance_method(:render)
+      changed = Liquid::VariableLookup.parse("changed")
+      values = { "plain" => "ORIGINAL", "item" => { "title" => "ORIGINAL" }, "changed" => "CHANGED" }
+      [["plain", { expression_cache: false }], ["item.title | escape", {}]].each do |markup, options|
+        GC.disable
+        template = Liquid::Template.parse("{{ #{markup} }}", error_mode: :warn, **options)
+        GC.enable
+        copy = template.root.body.dup
+        calls = 0
+        trace = TracePoint.new(:c_call) do |event|
+          next unless event.defined_class == Liquid::Variable && event.callee_id == :render_to_output_buffer
+
+          trace.disable
+          Liquid::Variable.define_method(:render) do |context|
+            calls += 1
+            self.name = changed
+            Liquid::Variable.define_method(:render, original)
+            ruby_render(context)
+          end
+        end
+        first = trace.enable { template.render!(values) }
+        GC.compact if GC.respond_to?(:compact)
+        actual = [first, template.render!(values), copy.render(Liquid::Context.new(values))]
+        abort [markup, calls, actual].inspect unless calls == 1 && actual == %w[CHANGED CHANGED CHANGED]
+      end
+    RUBY
+  end
+
+  def test_output_requires_public_empty_filter_arguments
+    assert_parser_child(<<~'RUBY')
+      require "liquid/c"
+
+      Liquid::Const.private_constant(:EMPTY_ARRAY)
+      ["plain", "item.title", "item.title | append: '!'"].each do |markup|
+        begin
+          Liquid::Template.parse("{{ #{markup} | escape }}", error_mode: :warn)
+        rescue NameError => error
+          abort error.message unless error.name == :EMPTY_ARRAY
+        else
+          abort "expected a private constant error for #{markup}"
+        end
+      end
+      template = Liquid::Template.parse("{{ item.title | append: '!' }}", error_mode: :warn)
+      abort "filter with an argument failed" unless template.render!("item" => { "title" => "a" }) == "a!"
+
+      tag = Class.new(Liquid::Tag) do
+        def initialize(...)
+          super
+          Liquid::Const.private_constant(:EMPTY_ARRAY)
+        end
+      end
+      Liquid::Const.public_constant(:EMPTY_ARRAY)
+      environment = Liquid::Environment.build { |env| env.register_tag("hide_array", tag) }
+      begin
+        Liquid::Template.parse("{% hide_array %}{{ plain | escape }}", environment: environment, error_mode: :warn)
+      rescue NameError => error
+        abort error.message unless error.name == :EMPTY_ARRAY
+      else
+        abort "expected a private constant error after the tag"
+      end
+    RUBY
+  end
+
+  def test_switching_the_vm_preserves_compiler_and_render_hooks
+    assert_parser_child(<<~RUBY)
+      require "liquid/c"
+
+      Liquid::Variable.define_method(:compile_evaluate) { |code| code.add_evaluate_expression("compiled") }
+      template = Liquid::Template.parse("{{ value }}", error_mode: :warn)
+      assigns = { "value" => "ruby" }
+      GC.disable
+      actual = [template.render!(assigns)]
+      Liquid::C.enabled = false
+      actual << template.render!(assigns)
+      Liquid::C.enabled = true
+      actual << template.render!(assigns)
+      abort actual.inspect unless actual == ["compiled", "ruby", "compiled"]
+
+      Liquid::C.enabled = false
+      original = Liquid::Variable.instance_method(:render)
+      Liquid::Variable.define_method(:render) do |context|
+        @filters << ["append", ["!"]]
+        Liquid::Variable.define_method(:render, original)
+        original.bind_call(self, context)
+      end
+      abort "Ruby hook was skipped" unless template.render!(assigns) == "ruby!"
+      Liquid::C.enabled = true
+      abort "Ruby hook's mutation was lost" unless template.render!(assigns) == "ruby!"
+    RUBY
+  end
+
+  def test_direct_output_guard_expires_on_tokenizer_line_update
+    skip("requires checked MRI output compiler") unless Liquid::C.respond_to?(:native_compiled_output_count, true)
+
+    assert_parser_child(<<~'RUBY')
+      require "liquid/c"
+      context = Liquid::ParseContext.new(error_mode: :warn)
+      context.liquid_c_nodes_disabled?
+      context.start_liquid_c_parsing
+      body = Liquid::C::BlockBody.new(context)
+      tokenizer = context.new_tokenizer("\n{{ item.title }}\n{{ item.title }}", start_line_number: 112_233)
+      line = Object.new
+      calls = 0
+      compile = Liquid::Variable.instance_method(:compile_evaluate)
+      line.define_singleton_method(:+) do |_offset|
+        Liquid::Variable.define_method(:compile_evaluate) do |code|
+          calls += 1
+          compile.bind_call(self, code)
+        end
+        112_235
+      end
+      first_line_update = Module.new
+      first_line_update.define_method(:+) do |offset|
+        if self == 112_233 && offset == 1
+          first_line_update.remove_method(:+)
+          line
+        else
+          super(offset)
+        end
+      end
+      Integer.prepend(first_line_update)
+      before = Liquid::C.send(:native_compiled_output_count)
+      was_disabled = GC.disable
+      begin
+        body.parse(tokenizer, context) { |*| }
+        body.freeze
+      ensure
+        GC.enable unless was_disabled
+        context.cleanup_liquid_c_parsing
+      end
+      abort "first output did not compile directly" unless Liquid::C.send(:native_compiled_output_count) == before + 1
+      abort "second output skipped its new compile hook" unless calls == 1
+      first, second = body.nodelist.grep(Liquid::Variable)
+      abort "wrong source lines" unless first.line_number.equal?(line) && second.line_number == 112_235
+      abort "incorrect rendered body" unless body.render(Liquid::Context.new("item" => { "title" => "ok" })) == "\nok\nok"
+    RUBY
+  end
+
+  def test_direct_output_respects_hooks_registered_before_liquid_c_load
+    skip("requires checked MRI output compiler") unless Liquid::C.respond_to?(:native_compiled_output_count, true)
+
+    assert_parser_child(<<~'RUBY')
+      require "liquid"
+      Liquid::Variable.prepend(Module.new do
+        def initialize(markup, context)
+          super(markup.sub("title", "subtitle"), context)
+        end
+      end)
+      require "liquid/c"
+      before = Liquid::C.send(:native_compiled_output_count)
+      was_disabled = GC.disable
+      begin
+        template = Liquid::Template.parse("{{ item.title | upcase }}", error_mode: :warn)
+        abort "preexisting constructor hook skipped" unless template.render!("item" => { "subtitle" => "ok" }) == "OK"
+      ensure
+        GC.enable unless was_disabled
+      end
+      abort "overridden constructor entered direct compiler" unless Liquid::C.send(:native_compiled_output_count) == before
+    RUBY
+  end
+
+  def test_direct_output_keeps_the_token_source_alive_through_reentry
+    skip("requires checked MRI output compiler") unless Liquid::C.respond_to?(:native_compiled_output_count, true)
+
+    assert_parser_child(<<~'RUBY')
+      require "liquid/c"
+      context = Liquid::ParseContext.new(error_mode: :warn)
+      context.liquid_c_nodes_disabled?
+      context.start_liquid_c_parsing
+      body = Liquid::C::BlockBody.new(context)
+      tokenizer = context.new_tokenizer("{{ item.title | upcase\n }}", start_line_number: 112_233)
+      line_update = Module.new
+      line_update.define_method(:+) do |offset|
+        if self == 112_233 && offset == 1
+          line_update.remove_method(:+)
+          tokenizer.send(:initialize, "", 112_234, false)
+          GC.verify_compaction_references(toward: :empty)
+        end
+        super(offset)
+      end
+      Integer.prepend(line_update)
+      was_disabled = GC.disable
+      begin
+        body.parse(tokenizer, context) { |*| }
+        body.freeze
+      ensure
+        GC.enable unless was_disabled
+        context.cleanup_liquid_c_parsing
+      end
+      variable = body.nodelist.first
+      abort "original token lost its markup or line" unless variable.raw == " item.title | upcase\n " && variable.line_number == 112_233
+      abort "incorrect rendered body" unless body.render(Liquid::Context.new("item" => { "title" => "ok" })) == "OK"
+    RUBY
+  end
+
+  def test_direct_output_respects_lookup_command_compilation_hook
+    skip("requires checked MRI output compiler") unless Liquid::C.respond_to?(:native_compiled_output_count, true)
+
+    assert_parser_child(<<~'RUBY')
+      require "liquid/c"
+      source = "{{ items.size | default: 'unavailable' }}"
+      assigns = { "items" => [1, 2] }
+      before = Liquid::C.send(:native_compiled_output_count)
+      was_disabled = GC.disable
+      begin
+        abort "expected a lookup command" unless Liquid::Template.parse(source).render!(assigns) == "2"
+        abort "expected a directly compiled command" unless Liquid::C.send(:native_compiled_output_count) == before + 1
+
+        original = Integer.instance_method(:[])
+        Integer.define_method(:[]) do |index, *args|
+          self == 1 && index == 0 && args.empty? ? 0 : original.bind_call(self, index, *args)
+        end
+        abort "lookup command hook skipped" unless Liquid::Template.parse(source).render!(assigns) == "unavailable"
+        abort "overridden lookup command was compiled directly" unless Liquid::C.send(:native_compiled_output_count) == before + 1
+      ensure
+        GC.enable unless was_disabled
+      end
     RUBY
   end
 

@@ -2,7 +2,6 @@
 #define LIQUID_BLOCK_H
 
 #include "document_body.h"
-#include "vm_assembler_pool.h"
 
 typedef struct block_body {
     bool compiled;
@@ -14,6 +13,7 @@ typedef struct block_body {
         } compiled;
         struct {
             VALUE parse_context;
+            VALUE token_source;
             vm_assembler_pool_t *vm_assembler_pool;
             bool blank;
             unsigned int render_score;

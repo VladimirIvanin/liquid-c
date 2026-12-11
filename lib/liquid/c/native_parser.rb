@@ -209,15 +209,20 @@ module Liquid
       end
 
       if STANDARD_GUARDS && Liquid::C.respond_to?(:native_register_short_variable_guards, true)
-        original_methods = GUARDS
+        # Ranges and bare brackets stay on the original parser.
+        original_methods = GUARDS.reject do |owner, _name, _method, _standard|
+          owner == Liquid::RangeLookup || owner == Liquid::RangeLookup.singleton_class
+        end.freeze
         method_reader = Module.instance_method(:instance_method)
         validate = lambda do
           original_methods.all? { |owner, name, method, _standard| method_reader.bind_call(owner, name) == method }
         end
-        method_guards = GUARDS.map do |owner, name, _method, _standard|
+        method_guards = original_methods.map do |owner, name, _method, _standard|
           [owner, name, ![:initialize, :lax_parse_filter_expressions].include?(name)]
         end
-        method_guards.concat(CONSTRUCTORS.map { |klass, name, _method| [klass.singleton_class, name, true] })
+        CONSTRUCTORS.each do |klass, name, _method|
+          method_guards << [klass.singleton_class, name, true] unless klass == Liquid::RangeLookup
+        end
         shadowed_constants = {
           Liquid => [:StringScanner],
           Liquid::Variable => [:Const],
@@ -240,12 +245,66 @@ module Liquid
           :COMPARISON_JUMP_TABLE,
           :NEXT_MATCHER_JUMP_TABLE,
         ]
-        constants = CONSTANT_GUARDS.select { |owner, name, *| owner != Liquid::Lexer || lexer_constants.include?(name) }
+        constants = CONSTANT_GUARDS.reject do |owner, name, *|
+          (owner == Liquid::Lexer && !lexer_constants.include?(name)) ||
+            (owner == Liquid && name == :RangeLookup) ||
+            (owner == Liquid::Expression && [:SELF, :RANGES_REGEX].include?(name))
+        end
+        # Lexer and Expression define these methods on their singleton classes.
+        # A constant there shadows the corresponding lexical class constant.
+        expression_constants = [:LITERALS, :VariableLookup, :INTEGER_REGEX, :FLOAT_REGEX, :DASH, :DOT, :ZERO, :NINE]
+        [[Liquid::Lexer, lexer_constants], [Liquid::Expression, expression_constants]].each do |owner, names|
+          singleton = owner.singleton_class
+          names.each { |name| constants << [singleton, name, nil, false, nil].freeze }
+        end
         constants << [Object, :StringScanner, StringScanner, true, nil].freeze
         constants.concat(shadowed_constants).freeze
         if method_reader.owner == Module &&
             method_reader.original_name == :instance_method && method_reader.source_location.nil?
-          Liquid::C.__send__(:native_register_short_variable_guards, method_guards, constants, validate, StringScanner)
+          c_source = File.expand_path("../c.rb", __dir__)
+          compile_source = File.join(__dir__, "compile_ext.rb")
+          compiler_specs = [
+            [Liquid::Variable.singleton_class, :c_parse, c_source, true],
+            [Liquid::Variable.singleton_class, :new, nil, true, Class],
+            [Liquid::Variable.singleton_class, :allocate, nil, true, Class],
+            [Liquid::Variable, :initialize, File.join(source_root, "variable.rb"), false],
+            [Liquid::Variable, :strict_parse, c_source, true],
+            [Liquid::Variable, :liquid_c_native_parse, nil, false],
+            [Liquid::Variable, :c_compilable?, c_source, true],
+            [Liquid::Variable, :compile_evaluate, compile_source, true],
+            [Liquid::Variable, :filters, File.join(source_root, "variable.rb"), true],
+            [Liquid::ParseContext, :line_number, File.join(source_root, "parse_context.rb"), true],
+            [Liquid::VariableLookup, :compile_evaluate, compile_source, true],
+            [Liquid::VariableLookup, :name, File.join(source_root, "variable_lookup.rb"), true],
+            [Liquid::VariableLookup, :lookups, File.join(source_root, "variable_lookup.rb"), true],
+          ]
+          [:strict_parse_with_error_mode_fallback, :strict_parse_with_error_context, :strict2_mode?].each do |name|
+            compiler_specs << [
+              Liquid::Variable, name, File.join(source_root, "parser_switching.rb"),
+              name != :strict_parse_with_error_context, Liquid::ParserSwitching,
+            ]
+          end
+          [:add_evaluate_expression, :add_find_variable, :add_lookup_guard, :patch_lookup_guard,
+            :add_lookup_command, :add_lookup_key, :add_filter].each do |name|
+            compiler_specs << [Liquid::C::BlockBody, name, nil, true]
+          end
+          compiler_originals = compiler_specs.map do |owner, name, path, _public_call, defining_owner|
+            method = method_reader.bind_call(owner, name)
+            break unless method.owner == (defining_owner || owner) &&
+              method.original_name == name && method.source_location&.first == path
+
+            [owner, name, method].freeze
+          rescue NameError
+            break
+          end
+          compiler_guards = compiler_specs.map { |owner, name, _path, public_call| [owner, name, public_call] } if compiler_originals
+          validate_compiler = lambda do
+            compiler_originals.all? { |owner, name, method| method_reader.bind_call(owner, name) == method }
+          end if compiler_originals
+          Liquid::C.__send__(
+            :native_register_short_variable_guards, method_guards, constants, validate, StringScanner,
+            compiler_guards, validate_compiler,
+          )
         end
       end
     end

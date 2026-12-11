@@ -63,17 +63,16 @@ VALUE vm_assembler_pool_new(void)
 static VALUE initialize_assembler(VALUE opaque)
 {
     vm_assembler_element_t *element = (void *)opaque;
-    vm_assembler_init(&element->vm_assembler);
+    vm_assembler_init(&element->vm_assembler, 32);
     return Qnil;
 }
 
 vm_assembler_t *vm_assembler_pool_alloc_assembler(vm_assembler_pool_t *pool)
 {
     vm_assembler_element_t *element;
-    if (!pool->freelist) {
+    if (!pool || !pool->freelist) {
         vm_assembler_allocation_checkpoint();
         element = ruby_xcalloc(1, sizeof(vm_assembler_element_t));
-        element->next = NULL;
         int state = 0;
         rb_protect(initialize_assembler, (VALUE)element, &state);
         if (state) {
@@ -103,6 +102,10 @@ void vm_assembler_pool_free_assembler(vm_assembler_t *assembler)
 
 void vm_assembler_pool_recycle_assembler(vm_assembler_pool_t *pool, vm_assembler_t *assembler)
 {
+    if (!pool) {
+        vm_assembler_pool_free_assembler(assembler);
+        return;
+    }
     vm_assembler_element_t *element = get_element_from_assembler(assembler);
     vm_assembler_reset(&element->vm_assembler);
     element->next = pool->freelist;

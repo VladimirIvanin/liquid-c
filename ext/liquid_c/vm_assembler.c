@@ -86,23 +86,19 @@ static void vm_assembler_common_init(vm_assembler_t *code)
     code->parsing = true;
 }
 
-void vm_assembler_init(vm_assembler_t *code)
+void vm_assembler_init(vm_assembler_t *code, size_t instruction_capacity)
 {
     memset(code, 0, sizeof(*code));
-    vm_assembler_allocation_checkpoint();
-    code->instructions = c_buffer_allocate(8);
-    vm_assembler_allocation_checkpoint();
-    code->constants = c_buffer_allocate(8 * sizeof(VALUE));
-    vm_assembler_allocation_checkpoint();
-    code->constants_table = st_init_numtable();
     vm_assembler_common_init(code);
+    vm_assembler_allocation_checkpoint();
+    code->instructions = c_buffer_allocate(instruction_capacity);
 }
 
 void vm_assembler_reset(vm_assembler_t *code)
 {
     c_buffer_reset(&code->instructions);
     c_buffer_reset(&code->constants);
-    st_clear(code->constants_table);
+    if (code->constants_table) st_clear(code->constants_table);
     vm_assembler_common_init(code);
 }
 
@@ -310,12 +306,16 @@ void update_instructions_constants_table_index_ref(c_buffer_t *instructions, siz
 void vm_assembler_concat(vm_assembler_t *dest, const vm_assembler_t *src)
 {
     size_t dest_element_count = c_buffer_size(&dest->constants) / sizeof(VALUE);
+    c_buffer_reserve_for_write(&dest->constants, c_buffer_size(&src->constants));
 
     // merge src constants table into dest constants table with new index
-    struct merge_constants_table_func_args arg;
-    arg.hash = dest->constants_table;
-    arg.increment_amount = dest_element_count;
-    st_foreach(src->constants_table, merge_constants_table, (VALUE)&arg);
+    if (src->constants_table && src->constants_table->num_entries) {
+        struct merge_constants_table_func_args arg = {
+            .hash = vm_assembler_constants_table(dest),
+            .increment_amount = dest_element_count,
+        };
+        st_foreach(src->constants_table, merge_constants_table, (VALUE)&arg);
+    }
 
     // merge constants array
     c_buffer_concat(&dest->constants, &src->constants);

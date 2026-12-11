@@ -36,7 +36,8 @@ typedef struct vm {
 void liquid_define_vm(void);
 vm_t *vm_cached_for_context(VALUE context);
 vm_t *vm_from_context(VALUE context);
-void liquid_vm_render(block_body_header_t *block, const VALUE *const_ptr, VALUE context, VALUE output, const VALUE *nodelist);
+void liquid_vm_render(block_body_header_t *block, const VALUE *const_ptr, VALUE context, VALUE output,
+    const VALUE *nodelist, document_body_t *document);
 void liquid_vm_next_instruction(const uint8_t **ip_ptr);
 bool liquid_vm_filtering(VALUE context);
 VALUE liquid_vm_evaluate(VALUE context, vm_assembler_t *code);

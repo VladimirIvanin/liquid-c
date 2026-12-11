@@ -110,8 +110,10 @@ static void tokenizer_next_for_liquid_tag(tokenizer_t *tokenizer, token_t *token
     } else {
         tokenizer->cursor = end_full;
     }
-    if (!NIL_P(tokenizer->line_number))
+    if (!NIL_P(tokenizer->line_number)) {
+        token->called_ruby = true;
         tokenizer->line_number = rb_funcall(tokenizer->line_number, rb_intern("+"), 1, INT2FIX(1));
+    }
 
     const char *end_trimmed = read_while_reverse(start_trimmed, end_full, rb_isspace);
 
@@ -233,7 +235,10 @@ found:
 
     if (!NIL_P(tokenizer->line_number)) {
         int lines = count_newlines(token->str_full, token->str_full + token->len_full);
-        if (lines) tokenizer->line_number = rb_funcall(tokenizer->line_number, rb_intern("+"), 1, INT2NUM(lines));
+        if (lines) {
+            token->called_ruby = true;
+            tokenizer->line_number = rb_funcall(tokenizer->line_number, rb_intern("+"), 1, INT2NUM(lines));
+        }
     }
 }
 

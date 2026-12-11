@@ -1,0 +1,27 @@
+{
+  "id": "mixed/catalog",
+  "source": "<h1>{{ shop.title | escape }}</h1>\n{% assign heading = shop.title | upcase %}\n{% for item in items %}\n  {% if item.visible %}\n    <article><h2>{{ item.title | default: 'Unknown' | escape }}</h2>{{ heading }}: {{ item['label'] | upcase }} ({{ item.score | plus: 1 }})</article>\n  {% endif %}\n{% endfor %}\n",
+  "assigns": {
+    "shop": {
+      "title": "A&B"
+    },
+    "items": [
+      {
+        "visible": true,
+        "title": "<entry>",
+        "label": "first",
+        "score": 2
+      },
+      {
+        "visible": false,
+        "title": "Hidden"
+      },
+      {
+        "visible": true,
+        "label": "second",
+        "score": 6
+      }
+    ]
+  },
+  "expected": "<h1>A&amp;B</h1>\n\n\n  \n    <article><h2>&lt;entry&gt;</h2>A&B: FIRST (3)</article>\n  \n\n  \n\n  \n    <article><h2>Unknown</h2>A&B: SECOND (7)</article>\n  \n\n"
+}

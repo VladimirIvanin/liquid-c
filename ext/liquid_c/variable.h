@@ -33,6 +33,7 @@ VALUE variable_placeholder_new(VALUE source, size_t offset, size_t length, VALUE
 void variable_placeholder_set(VALUE self, VALUE name, VALUE filters);
 VALUE variable_materialize(VALUE node);
 VALUE variable_from_parse(VALUE markup, VALUE context, VALUE line, VALUE name, VALUE filters);
+VALUE native_warn_tag_header(VALUE klass, VALUE name, VALUE markup, VALUE context);
 bool native_include_class_p(VALUE klass);
 VALUE native_parse_include(variable_parse_args_t *args, VALUE klass, VALUE name, VALUE markup);
 VALUE native_parse_capture(variable_parse_args_t *args, VALUE klass, VALUE name, VALUE markup);
@@ -44,6 +45,7 @@ void variable_placeholder_use_object(VALUE node);
 bool variable_render_methods_standard(void);
 bool liquid_vm_render_methods_standard(void);
 bool variable_render_traced(void);
+bool variable_render_hooks_traced(void);
 bool variable_output_method_standard(void);
 bool native_compiler_guard(variable_parse_args_t *args);
 bool native_control_guard(variable_parse_args_t *args);

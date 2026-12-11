@@ -4,7 +4,7 @@
 #include "vm_assembler.h"
 #include "document_body.h"
 
-static VALUE cLiquidCDocumentBody;
+static VALUE cLiquidCDocumentBody, empty_constants;
 
 static void document_body_mark(void *ptr)
 {
@@ -18,6 +18,8 @@ static void document_body_mark(void *ptr)
      * point to an incorrect object. */
     rb_gc_mark(body->self);
     rb_gc_mark(body->constants);
+    rb_gc_mark(body->assembler_pool);
+    rb_gc_mark(body->object_rendered_variables);
 }
 
 static void document_body_free(void *ptr)
@@ -47,7 +49,9 @@ static VALUE document_body_allocate(VALUE klass)
     VALUE obj = TypedData_Make_Struct(klass, document_body_t, &document_body_data_type, body);
     body->self = obj;
     body->frontend_cache_size = -1;
-    body->constants = rb_ary_new();
+    body->constants = empty_constants;
+    body->assembler_pool = Qfalse;
+    body->object_rendered_variables = Qnil;
     body->buffer = c_buffer_init();
     body->invalid_serials = c_buffer_init();
 
@@ -55,6 +59,29 @@ static VALUE document_body_allocate(VALUE klass)
 }
 
 #define DocumentBody_Get_Struct(obj, sval) TypedData_Get_Struct(obj, document_body_t, &document_body_data_type, sval)
+
+vm_assembler_pool_t *document_body_take_assembler_pool(VALUE self)
+{
+    document_body_t *body;
+    DocumentBody_Get_Struct(self, body);
+    VALUE obj = body->assembler_pool;
+    if (obj == Qfalse) {
+        // The first body has no predecessor to recycle. Allocate a pool
+        // only if another body is constructed in this parse.
+        body->assembler_pool = Qnil;
+        return NULL;
+    }
+
+    if (NIL_P(obj)) {
+        obj = vm_assembler_pool_new();
+        body->assembler_pool = obj;
+    }
+
+    vm_assembler_pool_t *pool;
+    VMAssemblerPool_Get_Struct(obj, pool);
+    RB_GC_GUARD(self);
+    return pool;
+}
 
 bool document_body_cache_stable(VALUE self, long size)
 {
@@ -85,7 +112,8 @@ void document_body_truncate(VALUE self, size_t buffer_size, long constants_len, 
     assert(serial <= body->next_serial);
     if (serial < body->next_serial)
         c_buffer_reserve_for_write(&body->invalid_serials, sizeof(serial_range_t));
-    rb_ary_resize(body->constants, constants_len);
+    if (RARRAY_LEN(body->constants) != constants_len)
+        rb_ary_resize(body->constants, constants_len);
     if (serial < body->next_serial) {
         serial_range_t range = { serial + 1, body->next_serial };
         // An enclosing case invalidates every range recorded since its checkpoint.
@@ -103,6 +131,12 @@ void document_body_finish(VALUE self)
 {
     document_body_t *body;
     DocumentBody_Get_Struct(self, body);
+    if (RTEST(body->assembler_pool)) {
+        vm_assembler_pool_t *pool;
+        VMAssemblerPool_Get_Struct(body->assembler_pool, pool);
+        vm_assembler_pool_clear(pool);
+        body->assembler_pool = Qnil;
+    }
     size_t size = c_buffer_size(&body->buffer);
     size_t capacity = c_buffer_capacity(&body->buffer);
     if (capacity - size > 65536 && capacity - size > size / 4) {
@@ -130,10 +164,13 @@ document_body_entry_t document_body_write_block_body(VALUE self, bool blank, uin
     document_body_t *body;
     DocumentBody_Get_Struct(self, body);
 
-    if (c_buffer_size(&code->instructions) > UINT32_MAX ||
-        c_buffer_size(&code->constants) / sizeof(VALUE) > UINT32_MAX ||
-        (size_t)RARRAY_LEN(body->constants) > UINT32_MAX ||
-        c_buffer_size(&code->constants) / sizeof(VALUE) > UINT32_MAX - (size_t)RARRAY_LEN(body->constants))
+    size_t instructions_bytes = c_buffer_size(&code->instructions);
+    size_t constants_bytes = c_buffer_size(&code->constants);
+    assert(constants_bytes % sizeof(VALUE) == 0);
+    size_t constants_len = constants_bytes / sizeof(VALUE);
+    size_t constants_offset = (size_t)RARRAY_LEN(body->constants);
+    if (instructions_bytes > UINT32_MAX || constants_offset > UINT32_MAX ||
+        constants_len > UINT32_MAX - constants_offset)
         rb_raise(rb_eRangeError, "Liquid document exceeds bytecode representation");
     if (body->next_serial == SIZE_MAX)
         rb_raise(rb_eRangeError, "Too many Liquid block bodies");
@@ -141,33 +178,39 @@ document_body_entry_t document_body_write_block_body(VALUE self, bool blank, uin
     size_t old_size = c_buffer_size(&body->buffer);
     size_t alignment = alignof(block_body_header_t);
     size_t padding = (alignment - old_size % alignment) % alignment;
-    size_t instructions_bytes = c_buffer_size(&code->instructions);
     if (padding > SIZE_MAX - sizeof(block_body_header_t) ||
         instructions_bytes > SIZE_MAX - padding - sizeof(block_body_header_t))
         rb_raise(rb_eNoMemError, "Liquid document size overflow");
-    // Reserve every byte before appending constants. rb_ary_cat may raise;
-    // until it succeeds, the document's logical size is unchanged.
-    vm_assembler_allocation_checkpoint();
-    c_buffer_reserve_for_write(&body->buffer, padding + sizeof(block_body_header_t) + instructions_bytes);
 
-    assert(c_buffer_size(&code->constants) % sizeof(VALUE) == 0);
-    uint32_t constants_len = (uint32_t)(c_buffer_size(&code->constants) / sizeof(VALUE));
+    // Reserve the entire entry before appending constants, which can raise.
+    size_t entry_size = padding + sizeof(block_body_header_t) + instructions_bytes;
+    vm_assembler_allocation_checkpoint();
+    c_buffer_reserve_for_write(&body->buffer, entry_size);
 
     vm_assembler_allocation_checkpoint();
-    rb_ary_cat(body->constants, (VALUE *)code->constants.data, constants_len);
-    c_buffer_zero_pad_for_alignment(&body->buffer, alignment);
-    size_t buffer_offset = c_buffer_size(&body->buffer);
-    block_body_header_t *buf_block_body = c_buffer_extend_for_write(&body->buffer, sizeof(block_body_header_t));
-    buf_block_body->instructions_offset = (uint32_t)sizeof(block_body_header_t);
-    buf_block_body->instructions_bytes = (uint32_t)c_buffer_size(&code->instructions);
-    buf_block_body->constants_offset = (uint32_t)(RARRAY_LEN(body->constants) - constants_len);
-    buf_block_body->constants_len = constants_len;
-    buf_block_body->flags = 0;
-    if (blank) buf_block_body->flags |= BLOCK_BODY_HEADER_FLAG_BLANK;
-    buf_block_body->render_score = render_score;
-    buf_block_body->max_stack_size = code->max_stack_size;
+    if (constants_len > 0) {
+        if (body->constants == empty_constants) {
+            body->constants = rb_ary_new_from_values((long)constants_len, (VALUE *)code->constants.data);
+        } else {
+            rb_ary_cat(body->constants, (VALUE *)code->constants.data, (long)constants_len);
+        }
+    }
 
-    c_buffer_concat(&body->buffer, &code->instructions);
+    uint8_t *entry = body->buffer.data_end;
+    if (padding) memset(entry, 0, padding);
+    size_t buffer_offset = old_size + padding;
+    block_body_header_t *header = (block_body_header_t *)(entry + padding);
+    *header = (block_body_header_t) {
+        .instructions_offset = sizeof(*header),
+        .instructions_bytes = (uint32_t)instructions_bytes,
+        .constants_offset = (uint32_t)constants_offset,
+        .constants_len = (uint32_t)constants_len,
+        .flags = blank ? BLOCK_BODY_HEADER_FLAG_BLANK : 0,
+        .render_score = render_score,
+        .max_stack_size = code->max_stack_size,
+    };
+    memcpy(header + 1, code->instructions.data, instructions_bytes);
+    body->buffer.data_end += entry_size;
 
     return (document_body_entry_t) { .body = body, .buffer_offset = buffer_offset,
         .serial = ++body->next_serial };
@@ -178,4 +221,7 @@ void liquid_define_document_body(void)
     cLiquidCDocumentBody = rb_define_class_under(mLiquidC, "DocumentBody", rb_cObject);
     rb_global_variable(&cLiquidCDocumentBody);
     rb_define_alloc_func(cLiquidCDocumentBody, document_body_allocate);
+
+    empty_constants = rb_ary_freeze(rb_ary_new());
+    rb_global_variable(&empty_constants);
 }

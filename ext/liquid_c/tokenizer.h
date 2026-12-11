@@ -17,7 +17,7 @@ typedef struct token {
     const char *str_trimmed, *str_full;
     long len_trimmed, len_full;
 
-    bool lstrip, rstrip;
+    bool lstrip, rstrip, called_ruby;
 } token_t;
 
 typedef struct tokenizer {

@@ -18,8 +18,9 @@ static bool native_enabled;
 static ID id_render, id_render_to_output_buffer, id_render_obj_to_output, id_ruby_render;
 static ID id_each;
 static VALUE portable_renderer_methods[3];
+static VALUE ruby_renderer_methods[3];
 
-bool liquid_vm_render_methods_standard(void)
+static bool vm_render_methods_match(const VALUE *methods, bool *gc_changed)
 {
     if (!liquid_method_basic_definition_p(CLASS_OF(cLiquidVariable), rb_intern("instance_method")) ||
         !liquid_method_basic_definition_p(CLASS_OF(portable_renderer_methods[0]), rb_intern("=="))) return false;
@@ -27,9 +28,16 @@ bool liquid_vm_render_methods_standard(void)
     const char *names[] = { "render", "render_to_output_buffer", "render_obj_to_output" };
     for (size_t i = 0; i < 3; i++) {
         VALUE current = rb_funcall(cLiquidVariable, rb_intern("instance_method"), 1, ID2SYM(rb_intern(names[i])));
-        if (!rb_equal(current, portable_renderer_methods[i])) return false;
+        if (!rb_equal(current, methods[i])) return false;
     }
-    return gc == liquid_gc_count();
+    bool stable = gc == liquid_gc_count();
+    if (gc_changed) *gc_changed = !stable;
+    return stable;
+}
+
+bool liquid_vm_render_methods_standard(void)
+{
+    return vm_render_methods_match(portable_renderer_methods, NULL);
 }
 
 
@@ -307,6 +315,8 @@ typedef struct vm_render_until_error_args {
     VALUE output;
     const uint8_t *node_line_number;
     const VALUE *nodelist;
+    document_body_t *document;
+    uint32_t constants_offset;
     bool evaluate_variable;
     size_t max_variable_stack_size;
     VALUE variable_node;
@@ -586,14 +596,36 @@ static VALUE vm_render_until_error(VALUE uncast_args)
 
                 args->ip = ip;
                 VALUE node = constants[variable_index];
-                bool materialized_variable = variable_placeholder_p(node) && variable_placeholder_object_render_p(node);
-                if (variable_placeholder_p(node) && !materialized_variable && native_enabled &&
+                bool placeholder = variable_placeholder_p(node);
+                bool object_render = placeholder && variable_placeholder_object_render_p(node);
+                bool traced = variable_render_hooks_traced();
+                if (placeholder && !object_render && native_enabled &&
                     *args->nodelist == Qundef && !variable_render_traced() && variable_render_methods_standard()) {
                     args->variable_node = node;
                     break;
                 }
-                bool custom_renderer = !variable_render_methods_standard();
-                if (variable_placeholder_p(node) && custom_renderer) variable_placeholder_use_object(node);
+                bool gc_changed = false;
+                const VALUE *renderers = native_enabled ? portable_renderer_methods : ruby_renderer_methods;
+                bool hook = (!placeholder && CLASS_OF(node) != cLiquidVariable) ||
+                    !vm_render_methods_match(renderers, &gc_changed);
+                if (placeholder && (hook || traced)) variable_placeholder_use_object(node);
+                if (!placeholder && (traced || hook || !NIL_P(args->document->object_rendered_variables))) {
+                    // A render hook can mutate the eager AST and restore the
+                    // original method. Body copies share the document's nodes.
+                    VALUE *rendered = &args->document->object_rendered_variables;
+                    VALUE key = SIZET2NUM((size_t)args->constants_offset + variable_index);
+                    // A GC during successful reflection disables bytecode
+                    // for this render, but alone says nothing about a hook.
+                    if (traced || (hook && (!gc_changed || !vm_render_methods_match(renderers, NULL)))) {
+                        if (NIL_P(*rendered)) {
+                            VALUE indices = rb_hash_new();
+                            if (NIL_P(*rendered)) *rendered = indices;
+                        }
+                        rb_hash_aset(*rendered, key, Qtrue);
+                    } else if (!NIL_P(*rendered)) {
+                        object_render = rb_hash_lookup2(*rendered, key, Qfalse) == Qtrue;
+                    }
+                }
                 node = variable_materialize(node);
                 VALUE materialized = Qnil;
                 variable_render_args_t render_args = {
@@ -604,7 +636,7 @@ static VALUE vm_render_until_error(VALUE uncast_args)
                         .variable = node,
                         .instructions = ip,
                         .constants = constants,
-                        .nodelist = materialized_variable || custom_renderer ? &materialized : args->nodelist,
+                        .nodelist = object_render || hook || traced || !native_enabled ? &materialized : args->nodelist,
                         .max_stack_size = args->max_variable_stack_size,
                     },
                     .output = output,
@@ -817,7 +849,8 @@ static VALUE vm_render_loop(VALUE opaque)
     return Qnil;
 }
 
-void liquid_vm_render(block_body_header_t *body, const VALUE *const_ptr, VALUE context, VALUE output, const VALUE *nodelist)
+void liquid_vm_render(block_body_header_t *body, const VALUE *const_ptr, VALUE context, VALUE output,
+    const VALUE *nodelist, document_body_t *document)
 {
     vm_t *vm = vm_from_context(context);
 
@@ -830,6 +863,8 @@ void liquid_vm_render(block_body_header_t *body, const VALUE *const_ptr, VALUE c
         .ip = block_body_instructions_ptr(body),
         .output = output,
         .nodelist = nodelist,
+        .document = document,
+        .constants_offset = body->constants_offset,
         .max_variable_stack_size = body->max_stack_size,
     };
     vm_execution_args_t execution_args = {
@@ -907,6 +942,21 @@ static VALUE vm_invalidate_contexts(VALUE self)
     return Qnil;
 }
 
+static VALUE vm_register_ruby_renderers(VALUE self, VALUE renderers)
+{
+    const ID names[] = { id_render, id_render_to_output_buffer, id_render_obj_to_output };
+    Check_Type(renderers, T_ARRAY);
+    for (long i = 0; i < RARRAY_LEN(renderers); i++) {
+        VALUE entry = RARRAY_AREF(renderers, i);
+        Check_Type(entry, T_ARRAY);
+        for (size_t j = 0; j < 3; j++) {
+            if (rb_ary_entry(entry, 0) == ID2SYM(names[j]))
+                ruby_renderer_methods[j] = rb_ary_entry(entry, 1);
+        }
+    }
+    return Qnil;
+}
+
 void liquid_define_vm(void)
 {
     mLiquidUtils = rb_const_get(mLiquid, rb_intern("Utils"));
@@ -928,11 +978,14 @@ void liquid_define_vm(void)
     rb_undef_alloc_func(cLiquidCVM);
     rb_define_singleton_method(cLiquidCVM, "invalidate_contexts", vm_invalidate_contexts, 0);
     rb_define_singleton_method(cLiquidCVM, "reset_context", vm_reset_context, 1);
+    rb_define_private_method(rb_singleton_class(cLiquidCVM), "register_ruby_renderers", vm_register_ruby_renderers, 1);
     rb_global_variable(&cLiquidCVM);
     const char *renderers[] = { "c_render", "c_render_to_output_buffer", "c_render_obj_to_output" };
     for (size_t i = 0; i < 3; i++) {
         portable_renderer_methods[i] = rb_funcall(cLiquidVariable, rb_intern("instance_method"), 1, ID2SYM(rb_intern(renderers[i])));
         rb_global_variable(&portable_renderer_methods[i]);
+        ruby_renderer_methods[i] = Qnil;
+        rb_global_variable(&ruby_renderer_methods[i]);
     }
 
 }

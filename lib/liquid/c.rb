@@ -176,6 +176,7 @@ Liquid::Variable.class_eval do
     define_method(:"ruby_#{name}", original)
     [name, original, instance_method(:"c_#{name}")]
   end.freeze
+  Liquid::C::VM.__send__(:register_ruby_renderers, Liquid::C::VARIABLE_RENDERERS)
 
   class << self
     def c_parse(markup, parse_context)
