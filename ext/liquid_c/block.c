@@ -161,11 +161,6 @@ static VALUE block_body_initialize_copy(VALUE self, VALUE other)
     return self;
 }
 
-static int is_id(int c)
-{
-    return rb_isalnum(c) || c == '_';
-}
-
 static tag_markup_t internal_block_body_parse(VALUE body_obj, block_body_t *body, parse_context_t *parse_context);
 static VALUE control_try_parse(VALUE klass, VALUE name, VALUE markup, variable_parse_args_t *args, parse_context_t *context);
 
@@ -283,7 +278,7 @@ static tag_markup_t internal_block_body_parse(VALUE body_obj, block_body_t *body
 
                 // Imitate \s*(\w+)\s*(.*)? regex
                 const char *name_start = read_while(start, end, rb_isspace);
-                const char *name_end = read_while(name_start, end, is_id);
+                const char *name_end = read_while(name_start, end, is_tag_id);
                 long name_len = name_end - name_start;
 
                 if (name_len == 0) {
@@ -427,7 +422,7 @@ static VALUE block_body_parse(VALUE self, VALUE tokenizer_obj, VALUE parse_conte
         .ruby_obj = parse_context_obj,
     };
     Tokenizer_Get_Struct(tokenizer_obj, parse_context.tokenizer);
-    parse_context_get_document_body(parse_context_obj);
+    VALUE document = parse_context_get_document_body(parse_context_obj);
     block_body_t *body;
     BlockBody_Get_Struct(self, body);
 
@@ -435,6 +430,7 @@ static VALUE block_body_parse(VALUE self, VALUE tokenizer_obj, VALUE parse_conte
     if (body->as.intermediate.parse_context != parse_context_obj) {
         rb_raise(rb_eArgError, "Liquid::C::BlockBody#parse called with different parse context");
     }
+    parse_context_check_tags(parse_context_obj, document, parse_context.tokenizer->source, parse_context.tokenizer->for_liquid_tag);
     vm_assembler_remove_leave(body->as.intermediate.code); // to extend block
 
     tag_markup_t unknown_tag = internal_block_body_parse(self, body, &parse_context);

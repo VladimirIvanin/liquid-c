@@ -81,6 +81,19 @@ static bool native_normal_hash(VALUE hash)
     return identity == Qfalse && liquid_gc_count() == before;
 }
 
+bool native_plain_tag_registry(VALUE tags)
+{
+    if (!native_normal_hash(tags)) return false;
+    // UnboundMethod#bind_call allocates on MRI 3.2. Only dispatch directly
+    // when both readers are builtins and tracing cannot run between them.
+    ID proc = rb_intern("default_proc"), value = rb_intern("default");
+    if (!variable_render_hooks_traced() && liquid_method_basic_definition_p(rb_cHash, proc) &&
+        liquid_method_basic_definition_p(rb_cHash, value))
+        return NIL_P(rb_funcallv(tags, proc, 0, NULL)) && NIL_P(rb_funcallv(tags, value, 0, NULL));
+    return NIL_P(native_hash_property(tags, HASH_DEFAULT_PROC_READER)) &&
+        NIL_P(native_hash_property(tags, HASH_DEFAULT_READER));
+}
+
 static VALUE native_capture_constant(VALUE owner, const char *name)
 {
     ID id = rb_intern(name);
@@ -1042,10 +1055,15 @@ typedef struct {
     uintptr_t entries[SHORT_METHOD_LIMIT];
     struct { ID name; bool public_call; } specs[SHORT_METHOD_LIMIT];
     size_t gc;
-    bool valid;
+    bool checked, valid;
 } short_method_guards_t;
 static short_method_guards_t short_method_guards, output_method_guards;
 static ID short_constant_names[SHORT_CONSTANT_LIMIT];
+static VALUE short_constant_reader;
+static const unsigned long long *constant_invalidations;
+static unsigned long long short_constant_epoch;
+static bool short_constants_valid;
+static long mutable_constant = -1;
 
 enum { WARN_IF, WARN_FOR, WARN_ASSIGN, WARN_TAG_COUNT };
 static struct {
@@ -1116,7 +1134,7 @@ static VALUE native_register_warn_tag(VALUE self, VALUE index, VALUE klass, VALU
 }
 
 static VALUE native_register_short_variable_guards(VALUE self, VALUE methods, VALUE constants, VALUE validator,
-    VALUE scanner, VALUE compiler_methods, VALUE compiler_validator)
+    VALUE scanner, VALUE compiler_methods, VALUE compiler_validator, VALUE reader)
 {
     if (!NIL_P(short_methods)) return Qnil;
     Check_Type(constants, T_ARRAY);
@@ -1128,8 +1146,16 @@ static VALUE native_register_short_variable_guards(VALUE self, VALUE methods, VA
         Check_Type(spec, T_ARRAY);
         if (RARRAY_LEN(spec) != 5 || (!RB_TYPE_P(RARRAY_AREF(spec, 0), T_CLASS) &&
             !RB_TYPE_P(RARRAY_AREF(spec, 0), T_MODULE)) || !SYMBOL_P(RARRAY_AREF(spec, 1))) return Qnil;
+        if (!NIL_P(RARRAY_AREF(spec, 4))) {
+            if (mutable_constant >= 0) reader = Qnil;
+            mutable_constant = i;
+        }
         short_constant_names[i] = SYM2ID(RARRAY_AREF(spec, 1));
         rb_obj_freeze(spec);
+    }
+    if (rb_obj_is_proc(reader)) {
+        short_constant_reader = reader;
+        constant_invalidations = dlsym(RTLD_DEFAULT, "ruby_vm_constant_cache_invalidations");
     }
     short_methods = rb_obj_freeze(methods);
     short_constants = rb_obj_freeze(constants);
@@ -1161,8 +1187,10 @@ static bool short_method_entries(VALUE methods, const short_method_guards_t *gua
 
 static bool short_methods_standard(VALUE methods, VALUE validator, short_method_guards_t *guards, size_t gc)
 {
-    if (guards->valid && guards->gc == gc)
-        return short_method_entries(methods, guards, guards->entries, false);
+    if (guards->checked && guards->gc == gc) {
+        if (guards->valid) return short_method_entries(methods, guards, guards->entries, false);
+        if (short_method_entries(methods, guards, guards->entries, false)) return false;
+    }
 
     // Entries are opaque identity tokens, scoped to one GC epoch. Refresh
     // against the original Ruby methods before trusting a new set of tokens.
@@ -1170,20 +1198,31 @@ static bool short_methods_standard(VALUE methods, VALUE validator, short_method_
     uintptr_t entries[SHORT_METHOD_LIMIT];
     if (!liquid_method_basic_definition_p(native_unbound_class, rb_intern("bind_call")) ||
         !liquid_method_basic_definition_p(native_unbound_class, rb_intern("==")) ||
-        !short_method_entries(methods, guards, entries, true) ||
-        !RTEST(rb_proc_call_with_block(validator, 0, NULL, Qnil)) ||
-        gc != liquid_gc_count() || short_variable_tracing() ||
+        !short_method_entries(methods, guards, entries, true)) return false;
+    bool valid = RTEST(rb_proc_call_with_block(validator, 0, NULL, Qnil));
+    if (gc != liquid_gc_count() || short_variable_tracing() ||
         !liquid_method_basic_definition_p(native_unbound_class, rb_intern("bind_call")) ||
         !liquid_method_basic_definition_p(native_unbound_class, rb_intern("==")) ||
         !short_method_entries(methods, guards, entries, false)) return false;
     memcpy(guards->entries, entries, (size_t)RARRAY_LEN(methods) * sizeof(*entries));
     guards->gc = gc;
-    guards->valid = true;
-    return true;
+    // A patched parser is often permanent. Remember negative validation
+    // as well, but retry when any entry changes or GC invalidates the tokens.
+    guards->valid = valid;
+    guards->checked = true;
+    return valid;
 }
 
 static bool short_constants_standard(void)
 {
+    // Only the bindings are covered by MRI's counter. In-place changes
+    // to the lexer table must always be detected.
+    unsigned long long epoch = constant_invalidations ? *constant_invalidations : 0;
+    if (constant_invalidations && short_constants_valid && epoch == short_constant_epoch) {
+        if (mutable_constant < 0) return true;
+        VALUE spec = RARRAY_AREF(short_constants, mutable_constant);
+        return native_snapshot_matches(RARRAY_AREF(spec, 2), RARRAY_AREF(spec, 4));
+    }
     for (long i = 0; i < RARRAY_LEN(short_constants); i++) {
         VALUE spec = RARRAY_AREF(short_constants, i);
         VALUE owner = RARRAY_AREF(spec, 0);
@@ -1193,6 +1232,11 @@ static bool short_constants_standard(void)
         } else if (!native_constant_matches_at(owner, name, RARRAY_AREF(spec, 2), RARRAY_AREF(spec, 4))) {
             return false;
         }
+    }
+    if (constant_invalidations) {
+        if (*constant_invalidations != epoch) return false;
+        short_constant_epoch = epoch;
+        short_constants_valid = true;
     }
     return true;
 }
@@ -1256,13 +1300,14 @@ static VALUE native_short_variable(VALUE markup, VALUE context, VALUE variable)
 
     size_t gc = liquid_gc_count();
     bool refresh = !short_method_guards.valid || short_method_guards.gc != gc;
-    if (!native_payload_methods_standard(N_SHORT_VARIABLE) ||
-        !short_methods_standard(short_methods, short_validator, &short_method_guards, gc) || !short_constants_standard() ||
+    if (!liquid_method_basic_definition_p(rb_cArray, rb_intern("all?")) ||
+        !short_methods_standard(short_methods, short_validator, &short_method_guards, gc) ||
+        !native_payload_methods_standard(N_SHORT_VARIABLE) || !short_constants_standard() ||
         gc != liquid_gc_count() || short_variable_tracing()) return Qnil;
     // Refresh can run Ruby. Read the cache and other inputs after it returns.
     if (refresh) {
         cache = short_expression_cache(context, false, NULL);
-        if (cache == Qundef || !native_payload_methods_standard(N_SHORT_VARIABLE)) return Qnil;
+        if (cache == Qundef) return Qnil;
     }
     if (!NIL_P(cache) && !native_string_cache(cache)) return Qnil;
 
@@ -1713,6 +1758,17 @@ bool native_compile_variable(variable_parse_args_t *args, VALUE line_number)
 bool native_compile_variable(variable_parse_args_t *args, VALUE line_number) { return false; }
 #endif
 
+bool native_line_increment_available(void)
+{
+#ifdef LIQUID_HAVE_SHORT_VARIABLE_GUARDS
+    return short_event_flags && short_local_events && !short_variable_tracing() &&
+        liquid_method_basic_definition_p(rb_cInteger, rb_intern("+")) &&
+        rb_method_boundp(rb_cInteger, rb_intern("+"), 3) == 1;
+#else
+    return false;
+#endif
+}
+
 static VALUE native_parser_tracing(VALUE self)
 {
     // Portable frontend checks methods before and after construction; the
@@ -1861,7 +1917,8 @@ void liquid_define_native_parser(void)
     short_methods = output_methods = Qnil;
     if (short_method_entry && short_event_flags && short_local_events && native_hash_compare_by_id) {
         VALUE *short_roots[] = {
-            &short_methods, &short_constants, &short_validator, &short_scanner_class, &output_methods, &output_validator,
+            &short_methods, &short_constants, &short_constant_reader, &short_validator, &short_scanner_class,
+            &output_methods, &output_validator,
         };
         for (size_t i = 0; i < sizeof(short_roots) / sizeof(short_roots[0]); i++) {
             *short_roots[i] = Qnil;
@@ -1875,7 +1932,7 @@ void liquid_define_native_parser(void)
         short_modes[1] = rb_intern("warn");
         short_modes[2] = rb_intern("strict");
         rb_define_private_method(rb_singleton_class(mLiquidC), "native_register_short_variable_guards",
-            native_register_short_variable_guards, 6);
+            native_register_short_variable_guards, 7);
 #if defined(HAVE_RB_AUTOLOAD_P) && defined(HAVE_RB_GC_COUNT) && defined(HAVE_RB_METHOD_BASIC_DEFINITION_P)
         for (size_t i = 0; i < WARN_TAG_COUNT; i++) {
             rb_global_variable(&warn_tags[i].klass);

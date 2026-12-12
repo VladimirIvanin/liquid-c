@@ -275,9 +275,15 @@ class NativeTagsTest < Minitest::Test
         @observation.inspect
       end
     end
-    environment = Liquid::Environment.build { |env| env.register_tag("observe", observer) }
+    environment = Liquid::Environment.build do |env|
+      env.register_tag("observe", observer)
+      env.register_tag("echo", observer)
+    end
     examples = {
       "{{ plain }}{% observe %}" => ["plain", 1],
+      "{{ obj.b }}{%- observe -%}" => ["obj.b", 1],
+      "{{ obj.b }}{% liquid\n observe\n%}" => ["obj.b", 1],
+      "{{ plain }}{% echo %}" => ["plain", 1],
       "{% if plain %}{% endif %}{% observe %}" => ["plain", 1],
       "{% for x in obj.a %}{% endfor %}{% observe %}" => ["obj.a", 1],
       "{% if obj.a %}{{ plain }}{% observe %}{% endif %}" => ["plain", 1],
@@ -289,6 +295,12 @@ class NativeTagsTest < Minitest::Test
         assert_equal(expected.inspect, template.render!("obj" => { "a" => [1] }), source)
       end
     end
+
+    environment = Liquid::Environment.build do |env|
+      env.tags.default_proc = ->(_tags, name) { observer if name == "alias" }
+    end
+    template = Liquid::Template.parse("{{ plain }}{% alias %}", environment: environment, error_mode: :warn)
+    assert_equal(["plain", 1].inspect, template.render!)
   end
 
   def test_warn_assignment_defers_to_the_previous_parser_for_a_private_filter_constant

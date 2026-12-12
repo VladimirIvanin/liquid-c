@@ -20,6 +20,7 @@ VALUE try_parse_constant_expression(parser_t *p);
 
 void liquid_define_parser(void);
 void liquid_define_native_parser(void);
+bool native_line_increment_available(void);
 
 #endif
 

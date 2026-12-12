@@ -1,6 +1,7 @@
 #include <assert.h>
 #include "liquid.h"
 #include "tokenizer.h"
+#include "parser.h"
 #include "stringutil.h"
 
 VALUE cLiquidTokenizer;
@@ -93,6 +94,21 @@ void tokenizer_setup_for_liquid_tag(tokenizer_t *tokenizer, const char *cursor, 
         tokenizer->cursor_end--;
 }
 
+// A Ruby call ends the current run of checked outputs. Keep ordinary line
+// counting inside that run, but leave patched arithmetic and tracing to Ruby.
+static void advance_line(tokenizer_t *tokenizer, token_t *token, int lines)
+{
+#if defined(LIQUID_HAVE_SHORT_VARIABLE_GUARDS) && SIZEOF_LONG == SIZEOF_VALUE
+    if (RB_FIXNUM_P(tokenizer->line_number) && FIX2LONG(tokenizer->line_number) <= FIXNUM_MAX - lines &&
+        native_line_increment_available()) {
+        tokenizer->line_number = LONG2FIX(FIX2LONG(tokenizer->line_number) + lines);
+        return;
+    }
+#endif
+    token->called_ruby = true;
+    tokenizer->line_number = rb_funcall(tokenizer->line_number, rb_intern("+"), 1, INT2NUM(lines));
+}
+
 // Tokenizes contents of {% liquid ... %}
 static void tokenizer_next_for_liquid_tag(tokenizer_t *tokenizer, token_t *token)
 {
@@ -111,8 +127,7 @@ static void tokenizer_next_for_liquid_tag(tokenizer_t *tokenizer, token_t *token
         tokenizer->cursor = end_full;
     }
     if (!NIL_P(tokenizer->line_number)) {
-        token->called_ruby = true;
-        tokenizer->line_number = rb_funcall(tokenizer->line_number, rb_intern("+"), 1, INT2FIX(1));
+        advance_line(tokenizer, token, 1);
     }
 
     const char *end_trimmed = read_while_reverse(start_trimmed, end_full, rb_isspace);
@@ -235,10 +250,7 @@ found:
 
     if (!NIL_P(tokenizer->line_number)) {
         int lines = count_newlines(token->str_full, token->str_full + token->len_full);
-        if (lines) {
-            token->called_ruby = true;
-            tokenizer->line_number = rb_funcall(tokenizer->line_number, rb_intern("+"), 1, INT2NUM(lines));
-        }
+        if (lines) advance_line(tokenizer, token, lines);
     }
 }
 

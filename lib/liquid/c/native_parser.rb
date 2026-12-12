@@ -22,7 +22,9 @@ module Liquid
       native_location = ->(location) { location.nil? || location == native_source }
       specifications = {
         Liquid::Variable => [:ruby_strict_parse, :parse_filterargs, :lax_parse_filter_expressions, :parse_context],
+        Liquid::Environment => [:tag_for_name],
         Liquid::ParseContext => [
+          :environment,
           :new_parser,
           :safe_parse_expression,
           :parse_expression,
@@ -259,6 +261,43 @@ module Liquid
         end
         constants << [Object, :StringScanner, StringScanner, true, nil].freeze
         constants.concat(shadowed_constants).freeze
+        # MRI 3.2 invalidates inline constant caches by name, including when a
+        # new constant shadows one in another namespace. Keep a live read site
+        # for every guarded name. If the compiler omitted any, use full checks.
+        reader = lambda do
+          [
+            Liquid::Expression::LITERALS,
+            Liquid::Expression::INTEGER_REGEX,
+            Liquid::Expression::FLOAT_REGEX,
+            Liquid::Expression::DASH,
+            Liquid::Expression::DOT,
+            Liquid::Expression::ZERO,
+            Liquid::Expression::NINE,
+            Liquid::Lexer::SPECIAL_TABLE,
+            Liquid::Lexer::WHITESPACE_OR_NOTHING,
+            Liquid::Lexer::EOS,
+            Liquid::Lexer::DOT_ORD,
+            Liquid::Lexer::TWO_CHARS_COMPARISON_JUMP_TABLE,
+            Liquid::Lexer::COMPARISON_JUMP_TABLE,
+            Liquid::Lexer::NEXT_MATCHER_JUMP_TABLE,
+            Liquid::Variable::JustTagAttributes,
+            Liquid::VariableLookup::COMMAND_METHODS,
+            Liquid::Const::EMPTY_ARRAY,
+            Liquid::VariableParser,
+            Liquid::Parser,
+            Liquid::ParseContext,
+            ::StringScanner,
+          ]
+        end
+        begin
+          iseq = RubyVM::InstructionSequence.of(reader) if defined?(RubyVM::InstructionSequence)
+          paths = iseq&.to_a&.last&.filter_map { |op, path| path if op == :opt_getconstant_path }
+          reader = nil unless paths && (constants.map { |spec| spec[1] } - paths.flatten).empty?
+          reader&.call
+        rescue NameError
+          # A constant may already be private when the extension loads.
+          reader = nil
+        end
         if method_reader.owner == Module &&
             method_reader.original_name == :instance_method && method_reader.source_location.nil?
           c_source = File.expand_path("../c.rb", __dir__)
@@ -321,6 +360,7 @@ module Liquid
             StringScanner,
             compiler_guards,
             validate_compiler,
+            reader,
           )
         end
       end

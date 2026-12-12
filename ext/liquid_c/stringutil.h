@@ -28,6 +28,11 @@ inline static int is_non_newline_space(int c)
     return rb_isspace(c) && c != '\n';
 }
 
+static inline int is_tag_id(int c)
+{
+    return rb_isalnum(c) || c == '_';
+}
+
 inline static bool is_word_char(char c)
 {
     return ISALNUM(c) || c == '_';

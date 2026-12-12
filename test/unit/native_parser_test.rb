@@ -59,6 +59,59 @@ class NativeParserTest < Minitest::Test
     assert_equal(1, stats[:accepted])
   end
 
+  def test_short_outputs_with_unused_custom_tags_and_reloaded_parser
+    skip("requires MRI short output guards") unless Liquid::C.respond_to?(:native_register_short_variable_guards, true)
+
+    assert_parser_child(<<~RUBY)
+      require "liquid/c"
+      env = Liquid::Environment.build { |e| e.register_tag("form", Class.new(Liquid::Tag)) }
+      stats = {}
+      parse = lambda do |source|
+        stats.clear
+        Liquid::Template.parse(source, environment: env, error_mode: :warn, native_parser_stats: stats)
+      end
+      GC.disable
+      source = "<form>{% if true %}{{ item.title | upcase }}{% endif %}</form>"
+      rendered = parse.call(source).render!("item" => { "title" => "yes" })
+      abort "unused tag disabled native output" unless rendered == "<form>YES</form>" && stats[:accepted]
+
+      original = Liquid::Parser.instance_method(:expression)
+      calls = 0
+      Liquid::Parser.define_method(:expression) do
+        calls += 1
+        name = original.bind_call(self)
+        name == "item.title" ? "item.alternate" : name
+      end
+      GC.start
+      2.times do
+        previous = calls
+        template = Liquid::Template.parse("{{ item.title }}", environment: env, error_mode: :warn)
+        result = template.render!("item" => { "title" => "original", "alternate" => "patched" })
+        abort "direct output ignored the patch" unless result == "patched" && calls > previous
+        previous = calls
+        parse.call("{{ item.title }}")
+        abort "parser hook skipped" unless calls > previous && !stats[:accepted]
+      end
+      Liquid::Parser.define_method(:expression, original)
+      parse.call("{{ item.title }}")
+      abort "parser failed to recover without GC" unless stats[:accepted]
+
+      original = Liquid::Expression::LITERALS
+      [42, 43].each do |value|
+        Liquid::Expression.send(:remove_const, :LITERALS)
+        Liquid::Expression.const_set(:LITERALS, original.merge("custom" => value).freeze)
+        abort "stale literal" unless parse.call("{{ custom }}").render! == value.to_s
+        Liquid::Expression.send(:remove_const, :LITERALS)
+        Liquid::Expression.const_set(:LITERALS, original)
+        parse.call("{{ item.title }}")
+        abort "literal guard failed to recover" unless stats[:accepted]
+      end
+      Liquid::Lexer::SPECIAL_TABLE[".".ord] = Liquid::Lexer::PIPE
+      rendered = parse.call("{{ item.upcase }}").render!("item" => "yes")
+      abort "lexer mutation ignored" unless rendered == "YES" && !stats[:accepted]
+    RUBY
+  end
+
   def test_short_output_frontend_preserves_hooks_and_diagnostics
     skip("requires MRI short output guards") unless Liquid::C.respond_to?(:native_register_short_variable_guards, true)
 

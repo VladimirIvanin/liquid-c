@@ -4,6 +4,26 @@
 require "test_helper"
 
 class TokenizerTest < Minitest::Test
+  def test_line_count_promotes_large_numbers
+    max = (1 << (0.size * 8 - 2)) - 1
+    tokenizer = Liquid::C::Tokenizer.new("\n\n", max, false)
+    tokenizer.shift
+    assert_equal(max + 2, tokenizer.line_number)
+  end
+
+  def test_line_count_preserves_tracing
+    skip("requires MRI short output guards") unless Liquid::C.respond_to?(:native_register_short_variable_guards, true)
+
+    tokenizer = Liquid::C::Tokenizer.new("\n\n", 42, false)
+    additions = []
+    trace = TracePoint.new(:c_call) do |event|
+      additions << event.self if event.defined_class == Integer && event.method_id == :+
+    end
+    trace.enable { tokenizer.shift }
+    assert_includes(additions, 42)
+    assert_equal(44, tokenizer.line_number)
+  end
+
   def test_tokenizer_nil
     tokenizer = new_tokenizer(nil)
     assert_nil(tokenizer.shift)
