@@ -83,6 +83,14 @@ const rb_data_type_t block_body_data_type = {
 
 #define BlockBody_Get_Struct(obj, sval) TypedData_Get_Struct(obj, block_body_t, &block_body_data_type, sval)
 
+static VALUE block_body_assembler_pool(VALUE self)
+{
+    block_body_t *body;
+    BlockBody_Get_Struct(self, body);
+    if (body->compiled || !body->as.intermediate.vm_assembler_pool) return Qnil;
+    return body->as.intermediate.vm_assembler_pool->self;
+}
+
 static VALUE block_body_allocate(VALUE klass)
 {
     block_body_t *body;
@@ -969,6 +977,7 @@ void liquid_define_block_body(void)
     rb_define_private_method(cLiquidCBlockBody, "initialize_copy", block_body_initialize_copy, 1);
     rb_define_method(cLiquidCBlockBody, "parse", block_body_parse, 2);
     rb_define_method(cLiquidCBlockBody, "freeze", block_body_freeze, 0);
+    rb_define_private_method(cLiquidCBlockBody, "assembler_pool", block_body_assembler_pool, 0);
     rb_define_private_method(cLiquidCBlockBody, "mark_discardable", block_body_mark_discardable, 0);
     rb_define_private_method(cLiquidCBlockBody, "discard_unreachable", block_body_discard_unreachable, 0);
     rb_define_method(cLiquidCBlockBody, "render_to_output_buffer", block_body_render_to_output_buffer, 2);

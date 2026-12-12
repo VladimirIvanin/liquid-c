@@ -94,10 +94,10 @@ class AuditRegressionTest < Minitest::Test
       body = Liquid::C::BlockBody.new(context)
       body.parse(context.new_tokenizer("x" * 1_048_576), context) { |*| }
       body.freeze
-      pool = ObjectSpace.each_object(Liquid::C::VMAssemblerPool).find do |candidate|
-        ObjectSpace.memsize_of(candidate) > 1_048_576
-      end
-      refute_nil(pool)
+      # TruffleRuby's heap enumeration can miss the pool referenced from native data.
+      pool = unfinished.last.send(:assembler_pool)
+      assert_instance_of(Liquid::C::VMAssemblerPool, pool)
+      assert_operator(ObjectSpace.memsize_of(pool), :>, 1_048_576)
       context.cleanup_liquid_c_parsing
       unfinished[order] = nil
       GC.start(full_mark: true, immediate_sweep: true)
