@@ -2,6 +2,6 @@
 
 module Liquid
   module C
-    VERSION = "5.1.7"
+    VERSION = "5.1.8"
   end
 end

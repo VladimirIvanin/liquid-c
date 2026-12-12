@@ -319,6 +319,9 @@ class NativeTagsTest < Minitest::Test
   def test_warn_speculation_defers_cache_publication_until_after_gc_and_reentry
     skip unless Liquid::C.respond_to?(:native_warn_tag_test_callback=, true)
 
+    # Restoring For#set_attribute in an earlier test changes its method entry.
+    # Start a fresh snapshot epoch before requiring the guarded path.
+    GC.start
     cache = {}
     seen = []
     before = Liquid::C.send(:native_warn_tag_counts)

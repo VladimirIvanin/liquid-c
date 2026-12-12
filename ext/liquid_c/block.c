@@ -278,6 +278,7 @@ static tag_markup_t internal_block_body_parse(VALUE body_obj, block_body_t *body
             case TOKEN_TAG:
             {
                 variable_guard->valid = false;
+                variable_guard->cache_scan_budget = 0;
                 const char *start = token.str_trimmed, *end = token.str_trimmed + token.len_trimmed;
 
                 // Imitate \s*(\w+)\s*(.*)? regex

@@ -1197,7 +1197,9 @@ static bool short_constants_standard(void)
     return true;
 }
 
-static VALUE short_expression_cache(VALUE context, bool allow_explicit_cache)
+enum { SHORT_CACHE_LIMIT = 32, OUTPUT_SCAN_STEP = 1024, OUTPUT_SCAN_LIMIT = 16384 };
+
+static VALUE short_expression_cache(VALUE context, bool allow_explicit_cache, variable_compile_guard_t *output)
 {
     if (!RTEST(rb_ivar_get(context, short_document_id)) ||
         parse_context_preserve_scanner(context) ||
@@ -1220,7 +1222,16 @@ static VALUE short_expression_cache(VALUE context, bool allow_explicit_cache)
         return Qundef;
     VALUE cache = rb_ivar_get(context, id_cache_native);
     if (!RTEST(cache)) return Qnil;
-    if (CLASS_OF(cache) != rb_cHash || OBJ_FROZEN(cache) || RHASH_SIZE(cache) > 32) return Qundef;
+    if (CLASS_OF(cache) != rb_cHash || OBJ_FROZEN(cache)) return Qundef;
+    size_t size = RHASH_SIZE(cache);
+    if (!output) return size <= SHORT_CACHE_LIMIT ? cache : Qundef;
+
+    // A successful scan covers a run of outputs until Ruby or GC intervenes.
+    // For large caches, use the normal parser until enough outputs have
+    // accumulated to pay for one full scan. Never infer validity from size.
+    if (output->cache_scan_budget < OUTPUT_SCAN_LIMIT) output->cache_scan_budget += OUTPUT_SCAN_STEP;
+    if (size > output->cache_scan_budget) return Qundef;
+    output->cache_scan_budget = 0;
     return cache;
 }
 
@@ -1234,7 +1245,7 @@ static VALUE native_short_variable(VALUE markup, VALUE context, VALUE variable)
     if (!memchr(bytes, '.', length) && !memchr(bytes, '|', length)) return Qnil;
     if (short_variable_tracing() || CLASS_OF(context) != native_context_class ||
         CLASS_OF(variable) != cLiquidVariable || rb_enc_get_index(markup) != utf8_encoding_index) return Qnil;
-    VALUE cache = short_expression_cache(context, false);
+    VALUE cache = short_expression_cache(context, false, NULL);
     if (cache == Qundef) return Qnil;
 
     native_parser_t probe = {
@@ -1250,7 +1261,7 @@ static VALUE native_short_variable(VALUE markup, VALUE context, VALUE variable)
         gc != liquid_gc_count() || short_variable_tracing()) return Qnil;
     // Refresh can run Ruby. Read the cache and other inputs after it returns.
     if (refresh) {
-        cache = short_expression_cache(context, false);
+        cache = short_expression_cache(context, false, NULL);
         if (cache == Qundef || !native_payload_methods_standard(N_SHORT_VARIABLE)) return Qnil;
     }
     if (!NIL_P(cache) && !native_string_cache(cache)) return Qnil;
@@ -1340,7 +1351,7 @@ static VALUE warn_tag_cache(VALUE context)
     const char *optout = getenv("LIQUID_C_NATIVE_TAGS");
     if (optout && !strcmp(optout, "false")) return Qundef;
     if (rb_ivar_get(context, id_mode_native) != ID2SYM(short_modes[1])) return Qundef;
-    VALUE cache = short_expression_cache(context, true);
+    VALUE cache = short_expression_cache(context, true, NULL);
     if (cache == Qundef) return Qundef;
     // Keep callbacks and the public variable statistics on their usual path.
     bool standard = true;
@@ -1375,7 +1386,11 @@ static VALUE warn_tag_header(VALUE klass, VALUE name, VALUE markup, VALUE contex
     VALUE cache = warn_tag_cache(context);
     if (cache == Qundef) return Qundef;
     size_t gc = liquid_gc_count();
-    if (!warn_tag_guard(kind, gc) || warn_tag_cache(context) != cache ||
+    // Only a method snapshot refresh calls the Ruby validators. Re-read
+    // the options and cache after either validator could have run.
+    bool refresh = !short_method_guards.valid || short_method_guards.gc != gc ||
+        !warn_tags[kind].guard.valid || warn_tags[kind].guard.gc != gc;
+    if (!warn_tag_guard(kind, gc) || (refresh && warn_tag_cache(context) != cache) ||
         (!NIL_P(cache) && !native_string_cache(cache)) || gc != liquid_gc_count() || short_variable_tracing()) return Qundef;
 
     native_parser_t parser = {
@@ -1490,7 +1505,8 @@ static bool native_output_guard(variable_parse_args_t *args, size_t gc)
     bool standard = true;
     rb_hash_foreach(options, native_output_option, (VALUE)&standard);
     if (!standard) return false;
-    VALUE cache = short_expression_cache(args->parse_context, false);
+    // native_output_option already rejected explicit caches.
+    VALUE cache = short_expression_cache(args->parse_context, true, guard);
     if (cache == Qundef || (!NIL_P(cache) && !native_string_cache(cache))) return false;
     guard->cache = cache;
     guard->gc_count = gc;
@@ -1638,6 +1654,9 @@ static VALUE native_emit_output(VALUE opaque)
 bool native_compile_variable(variable_parse_args_t *args, VALUE line_number)
 {
     if (NIL_P(output_methods) || !args->guard || short_variable_tracing()) return false;
+    // Custom tags can observe the shared scanner. Avoid lexing an output
+    // twice when this document already requires the regular parser.
+    if (!args->guard->valid && parse_context_preserve_scanner(args->parse_context)) return false;
 #ifdef LIQUID_C_TEST_ALLOC_FAILURES
     if (!NIL_P(native_parser_test_callback)) return false;
 #endif

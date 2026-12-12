@@ -11,6 +11,7 @@ extern VALUE cLiquidCVariableExpression;
 typedef struct {
     bool valid, control_validated, tags_enabled, control_checked, control_enabled, literals_checked;
     size_t gc_count;
+    size_t cache_scan_budget;
     VALUE cache;
     VALUE environment, tags, condition_literals;
 } variable_compile_guard_t;

@@ -223,6 +223,52 @@ class NativeParserTest < Minitest::Test
     RUBY
   end
 
+  def test_large_expression_cache_preserves_nodes_across_a_tag
+    prefix = Array.new(64) { |i| "{{ item.v#{i} }}" }.join
+    source = prefix + "{% assign z = 1 %}\n{{ item.v0 | escape }}{{ item.v0 }}"
+    [:lax, :warn, :strict, :strict2].each do |mode|
+      template = Liquid::Template.parse(source, error_mode: mode, line_numbers: true)
+      first, *others = template.root.nodelist.grep(Liquid::Variable)
+      cache = first.parse_context.instance_variable_get(:@expression_cache)
+      assert_same(first.name, cache.fetch("item.v0"))
+      assert_same(first.name, others[-2].name)
+      assert_same(first.name, others.last.name)
+      assert_equal(2, others.last.line_number)
+      assert_empty(template.warnings)
+      assert_equal("&\n&amp;&", template.render!("item" => { "v0" => "&" }))
+    end
+  end
+
+  def test_output_cache_scan_budget_and_same_size_key_replacement
+    skip("requires checked MRI output compiler") unless Liquid::C.respond_to?(:native_compiled_output_count, true)
+
+    assert_parser_child(<<~'RUBY')
+      require "liquid/c"
+      context = Liquid::ParseContext.new(error_mode: :warn)
+      cache = context.instance_variable_get(:@expression_cache)
+      1025.times { |i| cache["key#{i}"] = i }
+      parse = lambda do |source|
+        before = Liquid::C.send(:native_compiled_output_count)
+        template = Liquid::Template.new.parse(source, context)
+        [template, Liquid::C.send(:native_compiled_output_count) - before]
+      end
+      GC.disable
+      output = "{{ item.title }}"
+      template, count = parse.call(output * 3)
+      abort "expected fallback followed by two compiled outputs" unless count == 2
+      abort "cache miss was not shared" unless template.root.nodelist.grep(Liquid::Variable).all? do |node|
+        node.name.equal?(cache.fetch("item.title"))
+      end
+      _, count = parse.call(output + "{% assign z = item.title %}" + output)
+      abort "scan budget crossed a tag" unless count == 0
+      cache.delete("key0")
+      cache[Object.new] = 0
+      template, count = parse.call(output * 3)
+      abort "non-string key was missed" unless count == 0
+      abort "wrong fallback output" unless template.render!("item" => { "title" => "x" }) == "xxx"
+    RUBY
+  end
+
   def test_direct_output_bytecode_preserves_cache_and_eager_nodes
     skip("requires checked MRI output compiler") unless Liquid::C.respond_to?(:native_compiled_output_count, true)
 
